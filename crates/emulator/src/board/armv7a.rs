@@ -61,13 +61,36 @@ impl Profile {
     }
     pub fn before(&mut self, cpu: &dyn Cpu, pc: u64, now: u64) -> Result<Entry, String> {
         let cpsr = scalar(cpu, arm::CPSR)? as u32;
-        if cpsr & 0x20 != 0 {
-            return Ok(Entry::Execute);
-        }
         let mut bytes = [0; 4];
-        cpu.read_virtual(pc, Access::Fetch, &mut bytes)?;
-        self.before_word(cpu, pc, now, u32::from_le_bytes(bytes), cpsr)
+        let thumb = cpsr & 0x20 != 0;
+        let (word, width) = if thumb {
+            cpu.read_virtual(pc, Access::Fetch, &mut bytes[..2])?;
+            let first = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+            let (instruction, width) = if first >= 0xe800 {
+                cpu.read_virtual(pc + 2, Access::Fetch, &mut bytes[2..])?;
+                (u32::from_le_bytes(bytes).rotate_left(16), 4)
+            } else {
+                (first, 2)
+            };
+            let Some(word) = fujimod_emulator_cpu::armv7a::thumb_framework_instruction(instruction)
+            else {
+                return Ok(Entry::Execute);
+            };
+            (word, width)
+        } else {
+            cpu.read_virtual(pc, Access::Fetch, &mut bytes)?;
+            (u32::from_le_bytes(bytes), 4)
+        };
+        if thumb && !arm::thumb::condition_passed(cpsr) {
+            set(cpu, arm::CPSR, u64::from(arm::thumb::advance_it(cpsr)))?;
+            set(cpu, Register::Pc, pc.wrapping_add(width) | 1)?;
+            cpu.stop()?;
+            return Ok(Entry::Completed);
+        }
+        self.before_word(cpu, pc, now, word, cpsr, width)
     }
+    /// A framework instruction the counted backend already fetched. A Thumb instruction is
+    /// decoded again from the PC, because its width and IT state decide how it retires.
     pub(super) fn before_counted(
         &mut self,
         cpu: &dyn Cpu,
@@ -75,7 +98,11 @@ impl Profile {
         now: u64,
         word: u32,
     ) -> Result<Entry, String> {
-        self.before_word(cpu, pc, now, word, scalar(cpu, arm::CPSR)? as u32)
+        let cpsr = scalar(cpu, arm::CPSR)? as u32;
+        if cpsr & 0x20 != 0 {
+            return self.before(cpu, pc, now);
+        }
+        self.before_word(cpu, pc, now, word, cpsr, 4)
     }
     fn before_word(
         &mut self,
@@ -84,7 +111,15 @@ impl Profile {
         now: u64,
         word: u32,
         cpsr: u32,
+        width: u64,
     ) -> Result<Entry, String> {
+        let thumb = cpsr & 0x20 != 0;
+        let advance = || {
+            if thumb {
+                set(cpu, arm::CPSR, u64::from(arm::thumb::advance_it(cpsr)))?;
+            }
+            set(cpu, Register::Pc, pc.wrapping_add(width) | u64::from(thumb))
+        };
         let body = word & 0x0fff_ffff;
         if word >> 28 != 15 && !arm::condition_passes(word >> 28, cpsr) {
             return Ok(Entry::Execute);
@@ -125,7 +160,7 @@ impl Profile {
                         _ => return Err("ARMv7-A PMU operation is unsupported".into()),
                     }
                 }
-                set(cpu, Register::Pc, pc.wrapping_add(4))?;
+                advance()?;
                 cpu.stop()?;
                 return Ok(Entry::Completed);
             }
@@ -167,7 +202,7 @@ impl Profile {
                 _ => return Ok(Entry::Execute),
             }
         };
-        set(cpu, Register::Pc, pc.wrapping_add(4))?;
+        advance()?;
         cpu.stop()?;
         Ok(entry)
     }
