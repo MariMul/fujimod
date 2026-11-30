@@ -51,14 +51,18 @@
   .pbe-look-default
   .pbe-frame
   .fm-screen
-  :is([class*='rounded-['], [style*='border-radius']):not(.rounded-full):not(.fm-round) {
+  :is([class*='rounded-['], [style*='border-radius']):not(.rounded-full):not(.fm-round):not(
+    [style*='var(--m-chosen']
+  ) {
   border-radius: 6px !important;
 }
 .playback-page
   .pbe-look-glass
   .pbe-frame
   .fm-screen
-  :is([class*='rounded-['], [style*='border-radius']):not(.rounded-full):not(.fm-round) {
+  :is([class*='rounded-['], [style*='border-radius']):not(.rounded-full):not(.fm-round):not(
+    [style*='var(--m-chosen']
+  ) {
   border-radius: 8px !important;
 }
 
@@ -213,6 +217,157 @@
   --m-key-special: rgb(255 255 255 / 0.08);
   --m-key-edge: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 0 0 1px rgb(255 255 255 / 0.2);
   --m-key-focus: inset 0 0 0 2px rgb(255 255 255 / 0.95);
+}
+
+/* ---- The editor redrawn in playback's design language ----------------------
+   Under a playback theme (.pbe-pb) the editor keeps its layout and controls
+   but draws them as playback draws its menus: regular-weight type, section
+   labels as playback's list sections, flat wells, choices marked by the tab
+   underline, slim slider handles, the chosen rail tab on playback's pill,
+   name cards as playback's cards. Its own pages are untouched. */
+
+.pbe-look-fuji .pbe-pb {
+  --pbe-accent: #e01520;
+  --pbe-band: #0b0b0b;
+  --pbe-band-edge: #202020;
+  --pbe-label: #8c8c8c;
+  --pbe-pill: #f2f2f2;
+  --pbe-pill-ink: #111;
+  --pbe-card: rgb(6 6 6 / 0.92);
+  --pbe-card-edge: inset 0 0 0 1px #2e2e2e;
+}
+.pbe-look-default .pbe-pb {
+  --pbe-accent: #d0101e;
+  --pbe-band: #141414;
+  --pbe-band-edge: #2c2c2c;
+  --pbe-label: #a0a0a0;
+  --pbe-pill: #e6e6e6;
+  --pbe-pill-ink: #111;
+  --pbe-card: rgb(27 27 27 / 0.95);
+  --pbe-card-edge: inset 0 0 0 1px #3a3a3a;
+}
+.pbe-look-glass .pbe-pb {
+  --pbe-accent: #ff9f0a;
+  --pbe-band: rgb(255 255 255 / 0.04);
+  --pbe-band-edge: rgb(255 255 255 / 0.16);
+  --pbe-label: rgb(235 235 240 / 0.66);
+  --pbe-pill: rgb(255 255 255 / 0.216);
+  --pbe-pill-ink: #ff9f0a;
+  --pbe-card: rgb(20 20 22 / 0.619);
+  --pbe-card-edge: inset 0 1px 0 rgb(255 255 255 / 0.43), inset 0 0 0 1px rgb(255 255 255 / 0.155);
+}
+
+/* Type: playback sets everything in regular weight. */
+.pbe-pb .fm-screen :is(.font-semibold, .font-medium, .font-bold) {
+  font-weight: 400;
+}
+
+/* Section headings: playback's list sections, a full-width band with a hairline. */
+.pbe-pb .fm-screen section > button[class*='h-[26px]'] {
+  height: 36px;
+  margin-inline: -6px !important;
+  width: calc(100% + 12px) !important;
+  background: var(--pbe-band);
+  box-shadow: inset 0 -1px 0 var(--pbe-band-edge);
+}
+.pbe-pb .fm-screen section > button[class*='h-[26px]'] > span[class*='tracking-'] {
+  font-size: 17px !important;
+  letter-spacing: 0.5px;
+  color: var(--pbe-label) !important;
+}
+.pbe-pb
+  .fm-screen
+  section
+  > button[class*='h-[26px]'][style*='--m-focus']
+  > span[class*='tracking-'] {
+  color: #fff !important;
+}
+.pbe-pb .fm-screen section > button[class*='h-[26px]'] svg {
+  color: var(--pbe-label) !important;
+}
+
+/* Setting cells: the name small and gray, the value as playback writes values. */
+.pbe-pb .fm-screen span[class*='tracking-[0.08em]'][class*='text-[14px]'] {
+  font-size: 14px;
+  letter-spacing: 0.5px;
+  color: var(--pbe-label) !important;
+}
+.pbe-pb .fm-screen span.inline-flex[class*='text-[16px]'] {
+  font-size: 18px;
+  color: #fff !important;
+}
+.pbe-look-glass .pbe-pb .fm-screen span.inline-flex[class*='text-[16px]'] {
+  font-size: 17px;
+}
+.pbe-pb .fm-screen span[class*='text-[18px]'].truncate {
+  font-size: 20px;
+  font-weight: 500;
+}
+
+/* Wells go: the controls sit straight on the row. */
+.playback-page .pbe-pb.pbe-pb .fm-screen {
+  --m-well: transparent;
+  --m-well-edge: none;
+  --m-subpanel: transparent;
+  --m-subpanel-edge: none;
+  --m-rail-capsule-edge: inset 0 0 0 1px var(--pbe-band-edge);
+}
+
+/* Choices: the chosen one white over the tab underline, the rest gray. */
+.playback-page .pbe-pb.pbe-pb .fm-screen span[style*='var(--m-chosen, var(--m-selected'] {
+  background: transparent !important;
+  border-radius: 0 !important;
+  box-shadow: inset 0 -3px 0 var(--pbe-accent) !important;
+}
+.pbe-pb .fm-screen span[style*='var(--m-chosen, var(--m-selected'] ~ div span[style*='0.72)'] {
+  color: var(--pbe-label) !important;
+}
+.pbe-pb
+  .fm-screen
+  span[style*='var(--m-chosen, var(--m-selected']
+  ~ div
+  span[style*='0.72)']
+  > span {
+  background-color: var(--pbe-label) !important;
+}
+
+/* Sliders: a hairline track, the set range in the accent, a slim white handle. */
+.pbe-pb .fm-screen span[class*='inset-x-0'][class*='h-[5px]'] {
+  top: -1px !important;
+  height: 2px !important;
+  background: rgb(255 255 255 / 0.22) !important;
+  box-shadow: none !important;
+}
+.pbe-pb .fm-screen span[class*='-top-[3px]'][class*='h-[5px]']:not([class*='inset-x-0']) {
+  top: -2px !important;
+  height: 4px !important;
+  background: var(--pbe-accent) !important;
+}
+.pbe-pb .fm-screen span[class*='h-[24px]'][class*='w-[12px]'] {
+  width: 6px !important;
+  top: -11px !important;
+  height: 22px !important;
+  background: #fff !important;
+  border-radius: 1px !important;
+  box-shadow: 0 0 0 1.5px #000 !important;
+}
+.pbe-pb .fm-screen span[class*='right-[10px]'][class*='tabular-nums'] {
+  color: #fff !important;
+  font-size: 21px;
+}
+
+/* The rail: the chosen tab on playback's pill, its icon in the pill's ink. */
+.pbe-pb .fm-screen button[style*='background: var(--m-selected'] {
+  background: var(--pbe-pill) !important;
+}
+.pbe-pb .fm-screen button[style*='background: var(--m-selected'] svg * {
+  stroke: var(--pbe-pill-ink);
+}
+
+/* Name cards over the photo: playback's cards. */
+.pbe-pb .fm-screen div[class*='rounded-[12px]'][class*='font-semibold'] {
+  background: var(--pbe-card) !important;
+  box-shadow: var(--pbe-card-edge) !important;
 }
 
 /* ==== 2. An editor look on the playback screen ============================= */

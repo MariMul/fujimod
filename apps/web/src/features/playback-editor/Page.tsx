@@ -275,7 +275,9 @@ export default function PlaybackEditorFeature() {
                   style={{ transform: `scale(${scale()})` }}
                 >
                   {/* His page's frame around the editor: its base type and button styles. */}
-                  <div class="design-frame pbe-frame font-sans text-[15px] text-[#ddd]">
+                  <div
+                    class={`design-frame pbe-frame font-sans text-[15px] text-[#ddd]${chosen().family === 'playback' ? ' pbe-pb' : ''}`}
+                  >
                     <CameraScreen>
                       <UnifiedEditor s={s()} set={update} />
                     </CameraScreen>
