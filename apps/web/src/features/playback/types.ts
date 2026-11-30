@@ -1,3 +1,5 @@
+import type { RecipeLook } from './recipes';
+
 export type SceneKind = 'sunset' | 'sea' | 'street' | 'cafe' | 'forest' | 'night' | 'snow';
 
 export type GroupKind = 'burst' | 'bkt' | 'interval';
@@ -128,6 +130,19 @@ export interface Photo {
   raw: boolean;
   erased: boolean;
   dur: number;
+  /** A JPEG converted on the camera: its picture, in place of `img`. */
+  src?: string;
+  /** The recipe it was made with, in place of the sample card's for `recipe`. */
+  look?: RecipeLook;
+  /** For a converted JPEG: the frame (or its group's last frame) it follows. */
+  converted?: Photo;
+}
+
+/** A JPEG RAW CONVERSION created: its source frame, picture and recipe. */
+export interface ConvertedJpeg {
+  readonly source: Photo;
+  readonly src: string;
+  readonly look: RecipeLook;
 }
 
 export interface PhotoGroup {

@@ -1,10 +1,12 @@
 import { createSignal, For, onSettled, Show } from 'solid-js';
+import type { JSX } from '@solidjs/web';
 import { PlaybackEngine } from './engine';
 import { followTour, hintSlotKey, TOUR_STEPS, type TourStepId } from './tour';
 import {
   HINT_SLOTS,
   type GridHeadsMode,
   type GridSpacing,
+  type HintMap,
   type HintSlotId,
   type HudStyleMode,
   type KeyCode,
@@ -101,7 +103,27 @@ const ORDER_OPTIONS: readonly { readonly v: OrderMode; readonly label: string }[
   { v: 'TOP', label: 'Top' },
 ];
 
-export function PlaybackDemo() {
+/** What a page around the demo adds: another app over the screen, with its keys and looks. */
+export interface PlaybackDemoHost {
+  /** The page heading. */
+  title?: string;
+  /** A paragraph under the heading. */
+  intro?: () => JSX.Element;
+  /** Receives the engine once, before it mounts. */
+  attach?: (engine: PlaybackEngine) => void;
+  /** Drawn over the camera screen at its scale. */
+  overlay?: (scale: () => number) => JSX.Element;
+  /** The hint grid while the overlay takes the keys: labels and the key each slot presses. */
+  hints?: () => { labels: HintMap; key: (id: HintSlotId) => KeyCode } | null;
+  /** Classes around the screen and the controls: a look that styles both apps. */
+  lookClass?: () => string;
+  /** More classes on the playback screen. */
+  screenClass?: () => string;
+  /** In place of the Display panel's Theme row. */
+  lookRow?: () => JSX.Element;
+}
+
+export function PlaybackDemo(props: PlaybackDemoHost) {
   let boxEl: HTMLDivElement | undefined;
   let screenEl: HTMLDivElement | undefined;
   let eraseHoldTimer: ReturnType<typeof setTimeout> | undefined;
@@ -154,6 +176,12 @@ export function PlaybackDemo() {
     setSnap(next);
     syncTourProgress(prevSnap, next);
   });
+  props.attach?.(engine);
+  const hostHints = () => props.hints?.() ?? null;
+  const hintLabel = (id: HintSlotId) => {
+    const host = hostHints();
+    return (host ? host.labels[id] : snap().hints[id]) ?? '';
+  };
   const [snap, setSnap] = createSignal<UiSnapshot>(engine.snapshot());
   const [scale, setScale] = createSignal(1);
 
@@ -205,6 +233,8 @@ export function PlaybackDemo() {
     if (o.hudStyle === 'soft') classes.push('hud-soft');
     if (o.hudStyle === 'outline') classes.push('hud-outline');
     if (o.hudStyle === 'pills') classes.push('hud-pills');
+    const extra = props.screenClass?.();
+    if (extra) classes.push(extra);
     return classes.join(' ');
   };
 
@@ -256,6 +286,7 @@ export function PlaybackDemo() {
       tourOpen() &&
       !tourPlaying() &&
       !allTourDone() &&
+      !hostHints() &&
       currentStep().targets(snap()).includes(k)
     ) {
       parts.push('tour-target');
@@ -576,16 +607,15 @@ export function PlaybackDemo() {
   };
 
   const triggerHintSlot = (id: HintSlotId) => {
-    const label = snap().hints[id];
-    if (!label) return;
-    const key = hintSlotKey(id, snap());
+    if (!hintLabel(id)) return;
+    const key = hostHints()?.key(id) ?? hintSlotKey(id, snap());
     pressKey(key, true);
   };
 
   return (
     <>
       <header class="pb-header">
-        <h1>Fujimod Playback Demo</h1>
+        <h1>{props.title ?? 'Fujimod Playback Demo'}</h1>
         <button
           type="button"
           class={`pb-tour-toggle${allTourDone() ? ' done' : ''}${tourOpen() ? ' active' : ''}`}
@@ -607,6 +637,8 @@ export function PlaybackDemo() {
           </span>
         </button>
       </header>
+
+      <Show when={props.intro}>{(intro) => <p class="pb-intro">{intro()()}</p>}</Show>
 
       <Show when={tourOpen()}>
         <div class="pb-tour-bar" role="region" aria-label="Guided tour">
@@ -658,7 +690,7 @@ export function PlaybackDemo() {
         </div>
       </Show>
 
-      <div class="pb-lockup">
+      <div class={props.lookClass ? `pb-lockup ${props.lookClass()}` : 'pb-lockup'}>
         <div class="pb-screen-col">
           <div class={`pb-bezel${snap().options.screenSize !== 'fit' ? ' sized' : ''}`}>
             <div class="pb-screen-box" ref={(el) => (boxEl = el)} style={{ width: boxWidth() }}>
@@ -669,13 +701,14 @@ export function PlaybackDemo() {
                 aria-label="Camera screen"
                 style={{ transform: `scale(${scale()})` }}
               />
+              {props.overlay?.(scale)}
             </div>
           </div>
 
           <div class="pb-hint" aria-live="polite">
             <For each={HINT_SLOTS}>
               {([id, keyLabel]) => {
-                const label = () => snap().hints[id] ?? '';
+                const label = () => hintLabel(id);
                 const isErase = id === 'erase';
                 return (
                   <button
@@ -959,22 +992,29 @@ export function PlaybackDemo() {
             />
           </div>
 
-          <div class="opt-row">
-            <span class="lbl">Theme</span>
-            <span class="seg">
-              <For each={THEME_OPTIONS}>
-                {(item) => (
-                  <button
-                    type="button"
-                    aria-pressed={snap().options.theme === item.v ? 'true' : 'false'}
-                    onClick={(e) => blurAnd(e, () => engine.setOption('theme', item.v))}
-                  >
-                    {item.label}
-                  </button>
-                )}
-              </For>
-            </span>
-          </div>
+          <Show
+            when={props.lookRow}
+            fallback={
+              <div class="opt-row">
+                <span class="lbl">Theme</span>
+                <span class="seg">
+                  <For each={THEME_OPTIONS}>
+                    {(item) => (
+                      <button
+                        type="button"
+                        aria-pressed={snap().options.theme === item.v ? 'true' : 'false'}
+                        onClick={(e) => blurAnd(e, () => engine.setOption('theme', item.v))}
+                      >
+                        {item.label}
+                      </button>
+                    )}
+                  </For>
+                </span>
+              </div>
+            }
+          >
+            {(row) => row()()}
+          </Show>
 
           <div class="opt-row">
             <span class="lbl">Photo HUD</span>

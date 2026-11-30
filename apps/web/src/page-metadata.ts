@@ -125,6 +125,13 @@ export function pageMetadata(path: string) {
         'An interactive prototype of a modernized playback UI for Fujifilm cameras with grouped bursts, culling, compare, and calendar views.',
       canonical: siteOrigin + normalized,
     };
+  if (normalized === '/features/playback-editor/')
+    return {
+      title: 'Fujimod Playback + Editor',
+      description:
+        'The playback prototype and the custom settings editor as one camera: develop a RAW frame from playback and see the JPEG come back.',
+      canonical: siteOrigin + normalized,
+    };
   if (normalized === '/docs/sdk/focal/')
     return {
       title: 'FocalUI SDK · Fujimod',

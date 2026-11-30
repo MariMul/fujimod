@@ -1,4 +1,5 @@
 import { histSvg, ICONS, LIBRARY_TABS, sceneHtml } from './icons';
+import { recipeOf, recipeRows } from './recipes';
 import {
   buildSampleCard,
   dateOf,
@@ -18,6 +19,7 @@ import {
   CUSTOM_SLOTS,
   type CardSettingKey,
   type CardSettings,
+  type ConvertedJpeg,
   type CustomSlot,
   type DemoOptions,
   type GridItem,
@@ -172,6 +174,10 @@ export const KEYMAP: Readonly<Record<string, KeyCode>> = {
 
 export class PlaybackEngine {
   photos: Photo[] = [];
+  /** Opens RAW CONVERSION elsewhere (the editor over the screen): the RAW frames and the one to start on. */
+  rawHandoff: ((frames: Photo[], start: Photo) => void) | null = null;
+  /** Takes a key before playback does while it returns true (the editor over the screen). */
+  keyOverride: ((k: KeyCode) => boolean) | null = null;
   groups: PhotoGroup[] = [];
   liveSlots: Record<CustomSlot, string> = {
     C1: '',
@@ -591,7 +597,50 @@ export class PlaybackEngine {
   /* ---------- public controls API ---------- */
 
   press(k: KeyCode): void {
+    if (this.keyOverride?.(k)) return;
     this.act(() => this.handleKey(this.st.view, k));
+  }
+
+  /** Inserts JPEGs converted from RAW frames, each after its source (after the source's
+   * whole group for a group frame), and shows the last one. Without any, shows `back`. */
+  addConverted(back: Photo, jpegs: readonly ConvertedJpeg[]): Photo | null {
+    let no = Math.max(0, ...this.photos.map((p) => p.no));
+    let last: Photo | null = null;
+    for (const j of jpegs) {
+      const src = j.source;
+      const anchor = src.group ? src.group.frames[src.group.frames.length - 1] : src;
+      let at = this.photos.indexOf(anchor) + 1;
+      while (at < this.photos.length && this.photos[at].converted === anchor) at++;
+      const p: Photo = {
+        ...src,
+        no: ++no,
+        abs: anchor.abs,
+        img: undefined,
+        src: j.src,
+        dx: 0,
+        dy: 0,
+        exp: 1,
+        recipe: j.look.name,
+        c: '',
+        look: j.look,
+        converted: anchor,
+        group: null,
+        drive: 'S',
+        picked: false,
+        rejected: false,
+        rating: 0,
+        protect: false,
+        jpeg: true,
+        raw: false,
+        erased: false,
+      };
+      this.photos.splice(at, 0, p);
+      last = p;
+    }
+    this.refresh();
+    this.focusPhoto(last ?? back);
+    if (last) this.toast(`${jpegs.length} JPEG CREATED · ${fno(last)}`, 2400);
+    return last;
   }
 
   setOption<K extends keyof DemoOptions>(k: K, val: DemoOptions[K]): void {
@@ -1813,20 +1862,7 @@ export class PlaybackEngine {
     const pages: readonly { name: string; rows: readonly (readonly [string, string])[] }[] = [
       {
         name: 'RECIPE',
-        rows: [
-          ['FILM', p.film],
-          ['GRAIN', p.c ? 'WEAK' : 'OFF'],
-          ['DR', 'DR200'],
-          ['WB', 'AUTO'],
-          ['WB SHIFT', p.c ? 'R+2 B-5' : '0'],
-          ['COLOR', p.c ? '+2' : '0'],
-          ['HIGHLIGHT', p.c ? '+1' : '0'],
-          ['SHADOW', p.c ? '+1' : '0'],
-          ['SHARP', p.c ? '+1' : '0'],
-          ['NR', p.c ? '-4' : '0'],
-          ['CHROME FX', p.c ? 'STRONG' : 'OFF'],
-          ['CLARITY', p.c ? '+1' : '0'],
-        ],
+        rows: recipeRows(recipeOf(p)),
       },
       {
         name: 'CAMERA',
@@ -3388,6 +3424,11 @@ export class PlaybackEngine {
       this.toast(on ? 'GROUP PROTECTED' : 'PROTECTION OFF');
     } else if (r.a === 'raw') {
       const raws = fr.filter((f) => f.raw);
+      if (this.rawHandoff && raws.length) {
+        const start = frameTarget && raws.includes(frameTarget) ? frameTarget : this.keyOf(g);
+        this.rawHandoff(raws, raws.includes(start) ? start : raws[0]);
+        return;
+      }
       this.toast(
         raws.length
           ? `Hands ${raws.length} RAW files to the custom settings editor with ${this.keyOf(g).recipe}`
@@ -3564,6 +3605,10 @@ export class PlaybackEngine {
       if (p.rejected) p.picked = false;
       this.badgePopPhoto = p;
     } else if (r.a === 'raw') {
+      if (this.rawHandoff && p.raw) {
+        this.rawHandoff([p], p);
+        return;
+      }
       this.toast(
         p.raw ? `Opens the custom settings editor with ${p.recipe}` : 'This frame has no RAW file',
       );

@@ -22,6 +22,7 @@ const DesignIndex = lazy(() => import('./docs/design/Index'));
 const CustomSettingsEditor = lazy(() => import('./docs/design/custom-settings-editor/Page'));
 const CustomSettingsEditorFeature = lazy(() => import('./features/custom-settings-editor/Page'));
 const PlaybackFeature = lazy(() => import('./features/playback/Page'));
+const PlaybackEditorFeature = lazy(() => import('./features/playback-editor/Page'));
 const QrSharing = lazy(() => import('./text/QrSharing'));
 const textRoutes = {
   '/safety': lazy(() => import('./text/Safety')),
@@ -70,12 +71,14 @@ export default function App() {
                   ? CustomSettingsEditorFeature
                   : path === '/features/playback/' || path === '/features/playback'
                     ? PlaybackFeature
-                    : path.startsWith('/docs/sdk/')
-                      ? SdkDocs
-                      : isManualPath(path)
-                        ? Manual
-                        : path === '/'
-                          ? Home
-                          : undefined;
+                    : path === '/features/playback-editor/' || path === '/features/playback-editor'
+                      ? PlaybackEditorFeature
+                      : path.startsWith('/docs/sdk/')
+                        ? SdkDocs
+                        : isManualPath(path)
+                          ? Manual
+                          : path === '/'
+                            ? Home
+                            : undefined;
   return Page ? <Guarded page={() => <Page />} /> : <ErrorPage status={404} />;
 }

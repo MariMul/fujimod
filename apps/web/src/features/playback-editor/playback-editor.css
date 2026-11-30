@@ -1,0 +1,358 @@
+/* Playback + editor: one camera screen, one look for both apps.
+
+   1. A playback theme on the editor: the editor's materials (the --m-* roles
+      of src/design/looks.tsx) drawn in that theme's colors. Playback's Glass
+      is the design kit's Glass at its default dials (set inline by the page).
+   2. An editor look on playback: the playback screen joins .fm-screen and
+      reads the same roles. Photos are never tinted. */
+
+.pbe-look-fuji .fm-screen {
+  --m-column: #050505;
+  --m-column-edge: inset -1px 0 0 #222;
+  --m-rail: #080808;
+  --m-rail-edge: inset -1px 0 0 #1e1e1e;
+  --m-popup: #060606;
+  --m-popup-edge: inset 0 0 0 1px #2c2c2c;
+  --m-cursor: #1f1f1f;
+  --m-cursor-edge: inset 3.5px 0 0 #e01520;
+  --m-separator: #1c1c1c;
+  --m-check: #e01520;
+  --m-panel: #060606;
+  --m-group: transparent;
+  --m-group-edge: none;
+  --m-group-gap: 0px;
+  --m-group-margin: 0px;
+  --m-cell: #0b0b0b;
+  --m-cell-edge: inset 0 -1px 0 #1c1c1c;
+  --m-chip: rgb(6 6 6 / 0.92);
+  --m-chip-edge: inset 0 0 0 1px #2e2e2e;
+  --m-track: #111;
+  --m-track-edge: inset 0 0 0 1px #262626;
+  --m-focus: #1f1f1f;
+  --m-focus-edge: inset 3.5px 0 0 #e01520, inset 0 1px 0 #2d2d2d, inset 0 -1px 0 #2d2d2d;
+  --m-focus-ring: 0 0 0 2.5px #e01520;
+  --m-divider: inset 0 1px 0 #262626;
+  --m-accent: #e01520;
+  --m-confirm: #e01520;
+  --m-title: #050505;
+  --m-text-area: #000;
+  --m-tray: #080808;
+  --m-well: #070707;
+  --m-well-edge: inset 0 0 0 1px #222;
+  --m-mark: #e01520;
+  --m-mark-plate: #e01520;
+  --m-mark-ink: #fff;
+  --m-subpanel: #0b0b0b;
+  --m-subpanel-edge: inset 0 1px 0 #202020, inset 0 -1px 0 #202020;
+  --m-rail-capsule-edge: inset 0 0 0 1px #2a2a2a;
+  --m-subcell: #111;
+  --m-subcell-edge: inset 0 -1px 0 #1c1c1c;
+  --m-subdivider: inset 0 1px 0 #1c1c1c;
+  --m-edit: #ffb224;
+  --m-key: #111;
+  --m-key-special: #0a0a0a;
+  --m-key-edge: inset 0 0 0 1px #999;
+  --m-key-focus: 0 0 0 2.5px #e01520;
+}
+
+.pbe-look-default .fm-screen {
+  --m-column: #1b1b1b;
+  --m-column-edge: inset -1px 0 0 #2c2c2c;
+  --m-rail: #111;
+  --m-rail-edge: inset -1px 0 0 #2c2c2c;
+  --m-popup: #1b1b1b;
+  --m-popup-edge: inset 0 0 0 1px #2c2c2c;
+  --m-cursor: #3c3c3c;
+  --m-cursor-edge: inset 4px 0 0 #d0101e;
+  --m-separator: #2c2c2c;
+  --m-check: #d0101e;
+  --m-panel: #1b1b1b;
+  --m-group: transparent;
+  --m-group-edge: none;
+  --m-group-gap: 0px;
+  --m-group-margin: 0px;
+  --m-cell: #161616;
+  --m-cell-edge: inset 0 -1px 0 #2c2c2c;
+  --m-chip: rgb(0 0 0 / 0.74);
+  --m-chip-edge: inset 0 0 0 1.5px rgb(255 255 255 / 0.9);
+  --m-track: #262626;
+  --m-track-edge: inset 0 0 0 1px #3a3a3a;
+  --m-focus: #3c3c3c;
+  --m-focus-edge: inset 4px 0 0 #d0101e;
+  --m-focus-ring: 0 0 0 3px #fff;
+  --m-divider: inset 0 1px 0 #2c2c2c;
+  --m-accent: #d0101e;
+  --m-confirm: #d0101e;
+  --m-title: #1b1b1b;
+  --m-text-area: #111;
+  --m-tray: #111;
+  --m-well: #0d0d0d;
+  --m-well-edge: inset 0 0 0 1px #2c2c2c;
+  --m-mark: #d0101e;
+  --m-mark-plate: #d0101e;
+  --m-mark-ink: #fff;
+  --m-subpanel: #141414;
+  --m-subpanel-edge: inset 0 1px 0 #2c2c2c, inset 0 -1px 0 #2c2c2c;
+  --m-rail-capsule-edge: inset 0 0 0 1px #2c2c2c;
+  --m-subcell: #222;
+  --m-subcell-edge: inset 0 -1px 0 #2c2c2c;
+  --m-subdivider: inset 0 1px 0 #2c2c2c;
+  --m-edit: #ffb224;
+  --m-key: #3a3a3a;
+  --m-key-special: #222;
+  --m-key-edge: inset 0 0 0 1px #555;
+  --m-key-focus: 0 0 0 3px #fff;
+}
+
+/* ---- An editor look on the playback screen ---- */
+
+.pb-screen.pb-m {
+  background: #0b0b0c;
+}
+.fm-look-contrast .pb-screen.pb-m,
+.fm-look-contrast .pb-screen.pb-m .bgcanvas,
+.fm-look-contrast .pb-screen.pb-m .main {
+  background: #000 !important;
+}
+.pb-screen.pb-m .bgcanvas,
+.pb-screen.pb-m .main {
+  background: #0b0b0c !important;
+}
+.pb-screen.pb-m .title,
+.pb-screen.pb-m .tbar {
+  background: var(--m-title) !important;
+  border-bottom: 0 !important;
+  box-shadow: var(--m-divider);
+  backdrop-filter: var(--m-column-blur, none);
+}
+.pb-screen.pb-m .tbar {
+  box-shadow: inset 0 -1px 0 rgb(255 255 255 / 0.2);
+}
+.pb-screen.pb-m .rail {
+  background: var(--m-rail, var(--m-column)) !important;
+  border-right: 0;
+  box-shadow: var(--m-rail-edge, var(--m-column-edge));
+  backdrop-filter: var(--m-column-blur, none);
+}
+.pb-screen.pb-m .tbar .ttab.on,
+.pb-screen.pb-m .rail .tab.on {
+  color: var(--m-mark);
+}
+.pb-screen.pb-m .tbar .tline {
+  background: var(--m-mark);
+}
+.pb-screen.pb-m .tbar.focus .ttab.on,
+.pb-screen.pb-m .pill.focus {
+  color: #fff;
+  background: var(--m-focus);
+  box-shadow: var(--m-focus-edge);
+}
+.pb-screen.pb-m .tbar.focus .tline {
+  background: #fff;
+}
+.pb-screen.pb-m .rail.focus .tab.on {
+  color: #fff;
+}
+.pb-screen.pb-m .pill {
+  background: var(--m-chip);
+  box-shadow: var(--m-chip-edge);
+}
+.pb-screen.pb-m .sep,
+.pb-screen.pb-m .tbar .tsep {
+  background: var(--m-separator, rgb(255 255 255 / 0.2));
+}
+.pb-screen.pb-m .bar,
+.pb-screen.pb-m .pfoot {
+  background: var(--m-tray) !important;
+  border-top: 0;
+  box-shadow: var(--m-divider);
+}
+.pb-screen.pb-m .sec {
+  background: var(--m-subpanel);
+  border-bottom-color: transparent;
+  box-shadow: var(--m-subpanel-edge);
+  color: rgb(235 235 240 / 0.7);
+}
+.pb-screen.pb-m .row {
+  border-bottom-color: var(--m-separator, rgb(255 255 255 / 0.14));
+}
+.pb-screen.pb-m .row.f {
+  background: var(--m-focus);
+  box-shadow: var(--m-focus-edge);
+}
+.pb-screen.pb-m .row.f::before {
+  background: var(--m-accent);
+}
+.fm-look-glass .pb-screen.pb-m .row.f::before,
+.fm-look-contrast .pb-screen.pb-m .row.f::before {
+  display: none;
+}
+.pb-screen.pb-m .panel.side {
+  background: var(--m-column) !important;
+  border: 0 !important;
+  box-shadow: inset 1px 0 0 rgb(255 255 255 / 0.25);
+  backdrop-filter: var(--m-column-blur, none);
+}
+.pb-screen.pb-m .panel.side .title {
+  background: var(--m-title) !important;
+}
+.pb-screen.pb-m .panel.popup,
+.pb-screen.pb-m .gcard.popup {
+  background: var(--m-popup) !important;
+  border: 0 !important;
+  box-shadow:
+    var(--m-popup-edge),
+    0 12px 32px rgb(0 0 0 / 0.6);
+}
+.pb-screen.pb-m .panel.popup .title {
+  background: var(--m-popup) !important;
+  box-shadow: inset 0 -1px 0 var(--m-separator, #323235);
+}
+.pb-screen.pb-m .panel.popup .row {
+  border-bottom-color: var(--m-separator, #323235);
+}
+.pb-screen.pb-m .panel.popup .row.f {
+  background: var(--m-cursor);
+  box-shadow: var(--m-cursor-edge);
+}
+.pb-screen.pb-m .panel.popup .pfoot {
+  background: var(--m-popup) !important;
+}
+.pb-screen.pb-m .gcard,
+.pb-screen.pb-m .chip,
+.pb-screen.pb-m .stripcap,
+.pb-screen.pb-m .badge,
+.pb-screen.pb-m .toast,
+.pb-screen.pb-m.hud-pills .hudpill {
+  background: var(--m-chip) !important;
+  border: 0 !important;
+  box-shadow: var(--m-chip-edge);
+}
+.pb-screen.pb-m .k {
+  border: 0;
+  background: var(--m-key);
+  box-shadow: var(--m-key-edge);
+  color: #fff;
+}
+.pb-screen.pb-m .histbox {
+  border: 0;
+  background: var(--m-well);
+  box-shadow: var(--m-well-edge);
+}
+.pb-screen.pb-m .histbox svg rect {
+  fill: transparent;
+}
+.pb-screen.pb-m .info-sec {
+  border-top: 0 !important;
+  background: var(--m-cell);
+  box-shadow: var(--m-cell-edge);
+}
+.pb-screen.pb-m .shade {
+  background: rgb(0 0 0 / 0.3) !important;
+}
+.pb-screen.pb-m .ring,
+.pb-screen.pb-m .rth.cur {
+  border: 0;
+  outline: 0;
+  box-shadow: var(--m-focus-ring, var(--m-focus-edge));
+}
+.pb-screen.pb-m .ring {
+  left: -3px;
+  top: -3px;
+  right: -3px;
+  bottom: -3px;
+}
+/* Rounded looks round the playback surfaces as the editor rounds its own. */
+.pb-screen.pb-m .pill,
+.pb-screen.pb-m .gcard,
+.pb-screen.pb-m .panel.popup,
+.pb-screen.pb-m .toast,
+.pb-screen.pb-m .info-sec,
+.pb-screen.pb-m .histbox {
+  border-radius: 8px !important;
+}
+.pb-screen.pb-m .chip,
+.pb-screen.pb-m .stripcap,
+.pb-screen.pb-m .badge,
+.pb-screen.pb-m .k,
+.pb-screen.pb-m .ring {
+  border-radius: 6px;
+}
+
+/* ---- The editor over the playback screen ---- */
+
+.playback-page .pbe-editor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 720px;
+  height: 480px;
+  transform-origin: 0 0;
+  z-index: 60;
+  animation: pbe-in 150ms ease-out;
+}
+.playback-page .pbe-editor.closing {
+  opacity: 0;
+  transition: opacity 150ms ease-in;
+}
+@keyframes pbe-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .playback-page .pbe-editor {
+    animation: none;
+  }
+  .playback-page .pbe-editor.closing {
+    transition: none;
+  }
+}
+
+/* The Look row's two groups. */
+.playback-page .pbe-looks {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 10px;
+}
+.playback-page .pbe-looks .grp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.playback-page .pbe-looks .grp > i {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--pb-muted);
+}
+.playback-page .pbe-range {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.playback-page .pbe-range input {
+  width: 160px;
+  accent-color: #fff;
+}
+.playback-page .pbe-range output {
+  width: 28px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--pb-muted);
+}
+
+/* The design kit's Tailwind base resets lists; the notes keep their numbers. */
+.playback-page .pb-notes ol {
+  list-style: decimal;
+}
+.playback-page .pb-intro {
+  max-width: 760px;
+  margin: -6px 0 18px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: #c7c5bf;
+}
+.playback-page .pb-intro kbd {
+  margin-right: 0;
+}

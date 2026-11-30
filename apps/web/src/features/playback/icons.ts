@@ -88,12 +88,21 @@ function photoFilter(p: Photo): string {
   return f;
 }
 
+/** A photo's picture: a converted JPEG's own, or the sample image. */
+export function photoUrl(p: Photo): string | null {
+  if (p.src) return p.src;
+  return p.img === undefined ? null : `/features/playback/img/${p.img}.webp`;
+}
+
 export function sceneHtml(p: Photo, style: string): string {
-  if (p.img !== undefined) {
+  const url = photoUrl(p);
+  if (url) {
     const dx = p.dx ?? 0;
     const dy = p.dy ?? 0;
     const m = Math.max(Math.abs(dx), Math.abs(dy)) ? 1 + Math.max(Math.abs(dx), Math.abs(dy)) : 0;
-    return `<div class="scene" style="${style};filter:${photoFilter(p)}"><img src="/features/playback/img/${p.img}.webp" alt="" draggable="false" decoding="sync" style="position:absolute;left:${dx - m}%;top:${dy - m}%;width:${100 + 2 * m}%;height:${100 + 2 * m}%;object-fit:cover;display:block"></div>`;
+    /* A converted JPEG's picture already carries its look. */
+    const filter = p.src ? 'none' : photoFilter(p);
+    return `<div class="scene" style="${style};filter:${filter}"><img src="${url}" alt="" draggable="false" decoding="sync" style="position:absolute;left:${dx - m}%;top:${dy - m}%;width:${100 + 2 * m}%;height:${100 + 2 * m}%;object-fit:cover;display:block"></div>`;
   }
   return `<div class="scene" style="${style};filter:${photoFilter(p)}">${FALLBACK_SCENES[p.scene](p)}</div>`;
 }
