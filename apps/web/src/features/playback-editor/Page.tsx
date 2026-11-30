@@ -1,11 +1,9 @@
 import { For, Show, createSignal } from 'solid-js';
 
 import {
-  GLASS_DEFAULT,
   LOOK_NAMES,
   LookStyles,
   designLook,
-  glassVars,
   lookClass,
   setDesignLook,
   type Look,
@@ -208,6 +206,41 @@ export default function PlaybackEditorFeature() {
               onChange={(e) => setDesignLook.uppercase(e.currentTarget.checked)}
             />
           </div>
+          <div class="opt-row">
+            <label class="lbl" for="pbe-mark">
+              Mark color choices
+            </label>
+            <input
+              id="pbe-mark"
+              type="checkbox"
+              class="switch"
+              checked={look.mark}
+              onChange={(e) => setDesignLook.mark(e.currentTarget.checked)}
+            />
+          </div>
+          <div class="opt-row">
+            <span class="lbl">Stepped settings</span>
+            <span class="seg">
+              <For
+                each={
+                  [
+                    ['slider', 'Sliders'],
+                    ['tape', 'Tape dials'],
+                  ] as const
+                }
+              >
+                {([value, label]) => (
+                  <button
+                    type="button"
+                    aria-pressed={look.stepped === value ? 'true' : 'false'}
+                    onClick={() => setDesignLook.stepped(value)}
+                  >
+                    {label}
+                  </button>
+                )}
+              </For>
+            </span>
+          </div>
         </Show>
       </>
     );
@@ -217,7 +250,6 @@ export default function PlaybackEditorFeature() {
     <SiteFrame>
       <main class="feature-page playback-page">
         <LookStyles />
-        <style>{`.pbe-look-glass .fm-screen {${glassVars(GLASS_DEFAULT.opacity, GLASS_DEFAULT.contrast, GLASS_DEFAULT.lightness)} }`}</style>
         <PlaybackDemo
           title="Fujimod Playback + Editor"
           intro={() => (
@@ -242,9 +274,12 @@ export default function PlaybackEditorFeature() {
                   class={`pbe-editor${closing() ? ' closing' : ''}`}
                   style={{ transform: `scale(${scale()})` }}
                 >
-                  <CameraScreen>
-                    <UnifiedEditor s={s()} set={update} />
-                  </CameraScreen>
+                  {/* His page's frame around the editor: its base type and button styles. */}
+                  <div class="design-frame pbe-frame font-sans text-[15px] text-[#ddd]">
+                    <CameraScreen>
+                      <UnifiedEditor s={s()} set={update} />
+                    </CameraScreen>
+                  </div>
                 </div>
               )}
             </Show>

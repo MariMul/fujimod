@@ -1,13 +1,70 @@
-/* Playback + editor: one camera screen, one look for both apps.
+/* Playback + editor: one camera screen, six looks for both apps.
 
-   1. A playback theme on the editor: the editor's materials (the --m-* roles
-      of src/design/looks.tsx) drawn in that theme's colors. Playback's Glass
-      is the design kit's Glass at its default dials (set inline by the page).
-   2. An editor look on playback: the playback screen joins .fm-screen and
-      reads the same roles. Photos are never tinted. */
+   1. Playback's themes (Fuji dark, Focal, Glass): playback draws exactly as on
+      /features/playback/; the editor takes that theme's type, colors, corners,
+      focus and key glyphs through the --m-* roles of src/design/looks.tsx.
+   2. The editor's looks (Glass, High contrast, Fujimod menu): the editor draws
+      exactly as on the custom settings editor's page; the playback screen
+      joins .fm-screen and draws its surfaces as the editor draws its own:
+      the editor's type, cells, sheet, fly-outs, chips, key glyphs and focus.
+      Photos are never tinted. */
 
-.pbe-look-fuji .fm-screen {
-  --m-column: #050505;
+/* ==== 1. A playback theme on the editor ==================================== */
+
+/* The design kit loads Inter Variable for the editor; /features/playback/ does not,
+   so there playback's stacks fall past it. Without it here, playback's type is the
+   same on both pages. */
+.playback-page.playback-page {
+  --pb-f-screen: 'Roboto Condensed', 'Arial Narrow', system-ui, sans-serif;
+  --pb-f-head: system-ui, -apple-system, sans-serif;
+  --pb-f-body: system-ui, -apple-system, sans-serif;
+}
+
+.playback-page :is(.pbe-look-fuji, .pbe-look-default, .pbe-look-glass) .pbe-frame .fm-screen {
+  font-family: var(--pb-f-screen);
+}
+/* Playback's key glyphs: an outlined key, not a white plate. */
+.playback-page
+  :is(.pbe-look-fuji, .pbe-look-default, .pbe-look-glass)
+  .pbe-frame
+  .fm-screen
+  button
+  > span.bg-white.text-black:first-child {
+  background: transparent;
+  color: #eee;
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1.5px #ccc;
+}
+.playback-page .pbe-look-fuji .pbe-frame .fm-screen button > span.bg-white.text-black:first-child {
+  background: #111;
+  box-shadow: inset 0 0 0 1px #999;
+}
+.playback-page .pbe-look-glass .pbe-frame .fm-screen button > span.bg-white.text-black:first-child {
+  background: rgb(255 255 255 / 0.142);
+  color: #fff;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.22),
+    inset 0 0 0 1px rgb(255 255 255 / 0.2);
+}
+/* Playback's corners: Fuji dark square (fm-square), Focal 6 px, Glass 8 px. */
+.playback-page
+  .pbe-look-default
+  .pbe-frame
+  .fm-screen
+  :is([class*='rounded-['], [style*='border-radius']):not(.rounded-full):not(.fm-round) {
+  border-radius: 6px !important;
+}
+.playback-page
+  .pbe-look-glass
+  .pbe-frame
+  .fm-screen
+  :is([class*='rounded-['], [style*='border-radius']):not(.rounded-full):not(.fm-round) {
+  border-radius: 8px !important;
+}
+
+/* Fuji dark: black, flat rows on hairlines, the red stripe on focus. */
+.pbe-look-fuji .pbe-frame .fm-screen {
+  --m-column: #000;
   --m-column-edge: inset -1px 0 0 #222;
   --m-rail: #080808;
   --m-rail-edge: inset -1px 0 0 #1e1e1e;
@@ -21,17 +78,19 @@
   --m-group: transparent;
   --m-group-edge: none;
   --m-group-gap: 0px;
-  --m-group-margin: 0px;
-  --m-cell: #0b0b0b;
-  --m-cell-edge: inset 0 -1px 0 #1c1c1c;
-  --m-chip: rgb(6 6 6 / 0.92);
-  --m-chip-edge: inset 0 0 0 1px #2e2e2e;
-  --m-track: #111;
-  --m-track-edge: inset 0 0 0 1px #262626;
+  --m-group-margin: -6px;
+  --m-group-margin-end: -4px;
+  --m-cell: #000;
+  --m-cell-edge: inset 0 -1px 0 #1c1c1c, inset -1px 0 0 #1c1c1c;
+  --m-chip: rgb(0 0 0 / 0.82);
+  --m-chip-edge: inset 0 0 0 1.5px rgb(255 255 255 / 0.88);
+  --m-track: #0b0b0b;
+  --m-track-edge: inset 0 0 0 1px #222;
   --m-focus: #1f1f1f;
   --m-focus-edge: inset 3.5px 0 0 #e01520, inset 0 1px 0 #2d2d2d, inset 0 -1px 0 #2d2d2d;
   --m-focus-ring: 0 0 0 2.5px #e01520;
-  --m-divider: inset 0 1px 0 #262626;
+  --m-selected: #1e1e1e;
+  --m-divider: inset 0 1px 0 #222;
   --m-accent: #e01520;
   --m-confirm: #e01520;
   --m-title: #050505;
@@ -44,8 +103,8 @@
   --m-mark-ink: #fff;
   --m-subpanel: #0b0b0b;
   --m-subpanel-edge: inset 0 1px 0 #202020, inset 0 -1px 0 #202020;
-  --m-rail-capsule-edge: inset 0 0 0 1px #2a2a2a;
-  --m-subcell: #111;
+  --m-rail-capsule-edge: inset 0 0 0 1px #222;
+  --m-subcell: #050505;
   --m-subcell-edge: inset 0 -1px 0 #1c1c1c;
   --m-subdivider: inset 0 1px 0 #1c1c1c;
   --m-edit: #ffb224;
@@ -55,13 +114,14 @@
   --m-key-focus: 0 0 0 2.5px #e01520;
 }
 
-.pbe-look-default .fm-screen {
+/* Focal: playback's own grays, flat rows on #2c2c2c hairlines, the 4 px red stripe on #3c3c3c. */
+.pbe-look-default .pbe-frame .fm-screen {
   --m-column: #1b1b1b;
   --m-column-edge: inset -1px 0 0 #2c2c2c;
   --m-rail: #111;
   --m-rail-edge: inset -1px 0 0 #2c2c2c;
   --m-popup: #1b1b1b;
-  --m-popup-edge: inset 0 0 0 1px #2c2c2c;
+  --m-popup-edge: inset 0 0 0 1px #3a3a3a;
   --m-cursor: #3c3c3c;
   --m-cursor-edge: inset 4px 0 0 #d0101e;
   --m-separator: #2c2c2c;
@@ -70,23 +130,25 @@
   --m-group: transparent;
   --m-group-edge: none;
   --m-group-gap: 0px;
-  --m-group-margin: 0px;
-  --m-cell: #161616;
-  --m-cell-edge: inset 0 -1px 0 #2c2c2c;
+  --m-group-margin: -6px;
+  --m-group-margin-end: -4px;
+  --m-cell: #1b1b1b;
+  --m-cell-edge: inset 0 -1px 0 #2c2c2c, inset -1px 0 0 #2c2c2c;
   --m-chip: rgb(0 0 0 / 0.74);
   --m-chip-edge: inset 0 0 0 1.5px rgb(255 255 255 / 0.9);
   --m-track: #262626;
   --m-track-edge: inset 0 0 0 1px #3a3a3a;
   --m-focus: #3c3c3c;
   --m-focus-edge: inset 4px 0 0 #d0101e;
-  --m-focus-ring: 0 0 0 3px #fff;
+  --m-focus-ring: 0 0 0 3px #d0101e;
+  --m-selected: #3c3c3c;
   --m-divider: inset 0 1px 0 #2c2c2c;
   --m-accent: #d0101e;
   --m-confirm: #d0101e;
   --m-title: #1b1b1b;
   --m-text-area: #111;
   --m-tray: #111;
-  --m-well: #0d0d0d;
+  --m-well: #111;
   --m-well-edge: inset 0 0 0 1px #2c2c2c;
   --m-mark: #d0101e;
   --m-mark-plate: #d0101e;
@@ -100,183 +162,362 @@
   --m-edit: #ffb224;
   --m-key: #3a3a3a;
   --m-key-special: #222;
-  --m-key-edge: inset 0 0 0 1px #555;
-  --m-key-focus: 0 0 0 3px #fff;
+  --m-key-edge: inset 0 0 0 1.5px #ccc;
+  --m-key-focus: 0 0 0 3px #d0101e;
 }
 
-/* ---- An editor look on the playback screen ---- */
+/* Glass: playback's Glass, pure alpha with specular hairlines and no blur, the
+   white outline on focus and the amber mark. */
+.pbe-look-glass .pbe-frame .fm-screen {
+  --m-column: rgb(19 19 21 / 0.68);
+  --m-column-edge: inset -1px 0 0 rgb(255 255 255 / 0.344);
+  --m-column-blur: none;
+  --m-rail: rgb(19 19 21 / 0.604);
+  --m-rail-edge: inset -1px 0 0 rgb(255 255 255 / 0.344);
+  --m-popup: #1e1e20;
+  --m-popup-edge: inset 0 0 0 1px #3e3e42;
+  --m-cursor: #3a3a3c;
+  --m-cursor-edge: inset 0 0 0 2px rgb(255 255 255 / 0.95);
+  --m-separator: #323235;
+  --m-check: #ff9f0a;
+  --m-panel: rgb(26 26 28 / 0.81);
+  --m-group: transparent;
+  --m-group-edge: none;
+  --m-group-gap: 4px;
+  --m-group-margin: 0px;
+  --m-cell: rgb(20 20 22 / 0.619);
+  --m-cell-edge: inset 0 1px 0 rgb(255 255 255 / 0.43), inset 0 0 0 1px rgb(255 255 255 / 0.155);
+  --m-chip: rgb(20 20 22 / 0.619);
+  --m-chip-edge: inset 0 1px 0 rgb(255 255 255 / 0.43), inset 0 0 0 1px rgb(255 255 255 / 0.155);
+  --m-track: rgb(44 44 46 / 0.92);
+  --m-track-edge: inset 0 1px 0 rgb(255 255 255 / 0.43), inset 0 0 0 1px rgb(255 255 255 / 0.155);
+  --m-focus: rgb(255 255 255 / 0.216);
+  --m-focus-edge: inset 0 0 0 2px rgb(255 255 255 / 0.95);
+  --m-selected: rgb(255 255 255 / 0.216);
+  --m-divider: inset 0 1px 0 rgb(255 255 255 / 0.241);
+  --m-accent: #ff9f0a;
+  --m-confirm: #ff9f0a;
+  --m-title: rgb(0 0 0 / 0.643);
+  --m-text-area: rgb(0 0 0 / 0.46);
+  --m-tray: rgb(26 26 28 / 0.81);
+  --m-well: rgb(0 0 0 / 0.35);
+  --m-well-edge: inset 0 1px 0 rgb(0 0 0 / 0.35), inset 0 0 0 1px rgb(255 255 255 / 0.155);
+  --m-mark: #ff9f0a;
+  --m-mark-plate: rgb(44 44 46 / 0.92);
+  --m-mark-ink: #ff9f0a;
+  --m-subpanel: rgb(0 0 0 / 0.35);
+  --m-subpanel-edge: inset 0 1px 0 rgb(0 0 0 / 0.35), inset 0 -1px 0 rgb(255 255 255 / 0.241);
+  --m-rail-capsule-edge: inset 0 0 0 1px rgb(255 255 255 / 0.155);
+  --m-edit: #ff9f0a;
+  --m-key: rgb(255 255 255 / 0.142);
+  --m-key-special: rgb(255 255 255 / 0.08);
+  --m-key-edge: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 0 0 1px rgb(255 255 255 / 0.2);
+  --m-key-focus: inset 0 0 0 2px rgb(255 255 255 / 0.95);
+}
 
+/* ==== 2. An editor look on the playback screen ============================= */
+
+/* The editor's type: its sans-serif, the screen black under everything. */
 .pb-screen.pb-m {
-  background: #0b0b0c;
-}
-.fm-look-contrast .pb-screen.pb-m,
-.fm-look-contrast .pb-screen.pb-m .bgcanvas,
-.fm-look-contrast .pb-screen.pb-m .main {
-  background: #000 !important;
+  --pb-f-screen: var(--font-sans, ui-sans-serif, system-ui, sans-serif);
+  font-family: var(--pb-f-screen);
+  background: #000;
 }
 .pb-screen.pb-m .bgcanvas,
 .pb-screen.pb-m .main {
-  background: #0b0b0c !important;
+  background: #000 !important;
 }
+
+/* Title bars: the look's title surface, the editor's spaced semibold heading. */
 .pb-screen.pb-m .title,
 .pb-screen.pb-m .tbar {
   background: var(--m-title) !important;
   border-bottom: 0 !important;
-  box-shadow: var(--m-divider);
+  box-shadow: inset 0 -1px 0 var(--m-separator, rgb(255 255 255 / 0.14));
   backdrop-filter: var(--m-column-blur, none);
 }
-.pb-screen.pb-m .tbar {
-  box-shadow: inset 0 -1px 0 rgb(255 255 255 / 0.2);
+.pb-screen.pb-m .title .t {
+  color: #fff;
+  font-weight: 600;
+  letter-spacing: 0.1em;
 }
+
+/* The rail and the library's tab bar: the editor's rail; the chosen tab on the
+   chosen plate, the focused one ringed. */
 .pb-screen.pb-m .rail {
   background: var(--m-rail, var(--m-column)) !important;
-  border-right: 0;
+  border-right: 0 !important;
   box-shadow: var(--m-rail-edge, var(--m-column-edge));
   backdrop-filter: var(--m-column-blur, none);
 }
-.pb-screen.pb-m .tbar .ttab.on,
-.pb-screen.pb-m .rail .tab.on {
+.pb-screen.pb-m .pill {
+  border-radius: 11px;
+  background: var(--m-selected, rgb(255 255 255 / 0.24));
+  box-shadow: none;
+}
+.pb-screen.pb-m .pill.focus {
+  box-shadow: var(--m-focus-ring, var(--m-focus-edge));
+}
+.pb-screen.pb-m .rail .tab {
+  color: rgb(255 255 255 / 0.6);
+}
+.pb-screen.pb-m .rail .tab.on,
+.pb-screen.pb-m .rail.focus .tab.on {
+  color: #fff;
+}
+.pb-screen.pb-m .tbar .ttab.on {
   color: var(--m-mark);
 }
 .pb-screen.pb-m .tbar .tline {
   background: var(--m-mark);
 }
-.pb-screen.pb-m .tbar.focus .ttab.on,
-.pb-screen.pb-m .pill.focus {
+.pb-screen.pb-m .tbar.focus .ttab.on {
   color: #fff;
   background: var(--m-focus);
   box-shadow: var(--m-focus-edge);
 }
 .pb-screen.pb-m .tbar.focus .tline {
-  background: #fff;
-}
-.pb-screen.pb-m .rail.focus .tab.on {
-  color: #fff;
-}
-.pb-screen.pb-m .pill {
-  background: var(--m-chip);
-  box-shadow: var(--m-chip-edge);
+  background: transparent;
 }
 .pb-screen.pb-m .sep,
 .pb-screen.pb-m .tbar .tsep {
   background: var(--m-separator, rgb(255 255 255 / 0.2));
 }
-.pb-screen.pb-m .bar,
-.pb-screen.pb-m .pfoot {
-  background: var(--m-tray) !important;
-  border-top: 0;
-  box-shadow: var(--m-divider);
-}
-.pb-screen.pb-m .sec {
-  background: var(--m-subpanel);
-  border-bottom-color: transparent;
-  box-shadow: var(--m-subpanel-edge);
-  color: rgb(235 235 240 / 0.7);
-}
-.pb-screen.pb-m .row {
-  border-bottom-color: var(--m-separator, rgb(255 255 255 / 0.14));
-}
-.pb-screen.pb-m .row.f {
-  background: var(--m-focus);
-  box-shadow: var(--m-focus-edge);
-}
-.pb-screen.pb-m .row.f::before {
-  background: var(--m-accent);
-}
-.fm-look-glass .pb-screen.pb-m .row.f::before,
-.fm-look-contrast .pb-screen.pb-m .row.f::before {
-  display: none;
-}
+
+/* The Q menu and every list beside the photo: the editor's SETTING CONTROL
+   sheet, its rows the look's cells. */
 .pb-screen.pb-m .panel.side {
-  background: var(--m-column) !important;
+  background: var(--m-popup) !important;
   border: 0 !important;
-  box-shadow: inset 1px 0 0 rgb(255 255 255 / 0.25);
-  backdrop-filter: var(--m-column-blur, none);
+  border-radius: 14px 0 0 14px !important;
+  box-shadow: -10px 0 30px rgb(0 0 0 / 0.6);
+  overflow: hidden;
 }
-.pb-screen.pb-m .panel.side .title {
+.fm-look-fujimod .pb-screen.pb-m .panel.side {
+  background: var(--m-column) !important;
+}
+.pb-screen.pb-m .panel .title {
   background: var(--m-title) !important;
 }
-.pb-screen.pb-m .panel.popup,
+.pb-screen.pb-m .row {
+  border-bottom: 0;
+}
+.pb-screen.pb-m .row::before {
+  display: none;
+}
+/* Rows sit at fixed positions, so a transparent border keeps the look's gap
+   between them: the cell is drawn inside it. */
+.pb-screen.pb-m :is(.panel, .main) .row {
+  border: solid transparent;
+  border-width: calc(var(--m-group-gap, 0px) / 2) var(--m-group-gap, 0px);
+  background-clip: padding-box;
+  padding-left: 16px;
+  border-radius: 11px;
+  background-color: var(--m-cell);
+  box-shadow: var(--m-cell-edge);
+}
+.pb-screen.pb-m .row.f {
+  background-color: var(--m-focus) !important;
+  box-shadow: var(--m-focus-edge) !important;
+}
+.pb-screen.pb-m .row .val:not(.danger):not(.purple) {
+  color: rgb(255 255 255 / 0.62);
+}
+.pb-screen.pb-m .row.f .val:not(.danger):not(.purple) {
+  color: rgb(255 255 255 / 0.85);
+}
+/* Section labels: the editor's section headings. */
+.pb-screen.pb-m .sec {
+  background: transparent;
+  border-bottom: 0;
+  box-shadow: none;
+  color: rgb(255 255 255 / 0.56);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+}
+
+/* The library's day headings, drawn inline by the engine: section headings too. */
+.pb-screen.pb-m [style*='color:#a0a0a0;letter-spacing:.5px'] {
+  color: rgb(255 255 255 / 0.56) !important;
+  font-size: 15px !important;
+  font-weight: 600;
+  letter-spacing: 0.09em !important;
+}
+
+/* Fly-outs and confirmations: the editor's confirmation. */
+.pb-screen.pb-m .panel.popup:not(.side),
 .pb-screen.pb-m .gcard.popup {
   background: var(--m-popup) !important;
   border: 0 !important;
+  border-radius: 12px !important;
   box-shadow:
     var(--m-popup-edge),
-    0 12px 32px rgb(0 0 0 / 0.6);
+    0 18px 40px rgb(0 0 0 / 0.72) !important;
 }
-.pb-screen.pb-m .panel.popup .title {
-  background: var(--m-popup) !important;
-  box-shadow: inset 0 -1px 0 var(--m-separator, #323235);
+.pb-screen.pb-m .panel.popup:not(.side) .title {
+  box-shadow: inset 0 -1px 0 var(--m-separator);
 }
-.pb-screen.pb-m .panel.popup .row {
-  border-bottom-color: var(--m-separator, #323235);
+.pb-screen.pb-m .panel.popup:not(.side) .row {
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: inset 0 1px 0 var(--m-separator);
 }
-.pb-screen.pb-m .panel.popup .row.f {
-  background: var(--m-cursor);
-  box-shadow: var(--m-cursor-edge);
+.pb-screen.pb-m .panel.popup:not(.side) .row.f {
+  background-color: var(--m-cursor) !important;
+  box-shadow: var(--m-cursor-edge) !important;
 }
 .pb-screen.pb-m .panel.popup .pfoot {
   background: var(--m-popup) !important;
+  box-shadow: inset 0 1px 0 var(--m-separator);
 }
-.pb-screen.pb-m .gcard,
+/* Fujimod menu: the camera's own confirmation, a light plate under the menu's
+   red title bar with dark choices on it. */
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) {
+  background: #c8c8c8 !important;
+  box-shadow: 0 16px 44px rgb(0 0 0 / 0.75) !important;
+  padding-bottom: 8px;
+}
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) .title {
+  background: var(--m-accent) !important;
+  box-shadow: none;
+}
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) .row {
+  border: solid transparent;
+  border-width: 3px 8px;
+  background-color: #1c1c1c;
+  box-shadow: none;
+  color: #fff;
+}
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) .row.f {
+  background-color: #3a3a3c !important;
+  box-shadow: inset 0 0 0 2px #fff !important;
+}
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) .pfoot {
+  background: transparent !important;
+  box-shadow: none;
+  color: #111;
+}
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) .row.dim {
+  color: rgb(255 255 255 / 0.4);
+}
+/* The title's note on the red bar, the key hints on the light plate. */
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) .title > span {
+  color: rgb(255 255 255 / 0.82) !important;
+}
+.fm-look-fujimod .pb-screen.pb-m .panel.popup:not(.side) > div[style*='height:44px'] {
+  color: #111 !important;
+}
+.pb-screen.pb-m .shade {
+  background: rgb(0 0 0 / 0.62) !important;
+}
+
+/* Cards and labels over the photo: the editor's cards and key hints. */
+.pb-screen.pb-m .gcard {
+  background: var(--m-chip) !important;
+  border: 0 !important;
+  border-radius: 12px !important;
+  box-shadow: var(--m-chip-edge);
+  backdrop-filter: var(--m-column-blur, none);
+}
 .pb-screen.pb-m .chip,
 .pb-screen.pb-m .stripcap,
 .pb-screen.pb-m .badge,
-.pb-screen.pb-m .toast,
 .pb-screen.pb-m.hud-pills .hudpill {
   background: var(--m-chip) !important;
   border: 0 !important;
+  border-radius: 8px;
   box-shadow: var(--m-chip-edge);
+  color: #fff;
 }
+.pb-screen.pb-m .toast {
+  background: var(--m-chip);
+  border: 0;
+  border-radius: 12px;
+  box-shadow:
+    var(--m-chip-edge),
+    0 6px 20px rgb(0 0 0 / 0.45);
+  backdrop-filter: var(--m-column-blur, none);
+  font-weight: 500;
+}
+/* Key glyphs: the editor's white plate with the key in black. */
 .pb-screen.pb-m .k {
   border: 0;
-  background: var(--m-key);
-  box-shadow: var(--m-key-edge);
-  color: #fff;
+  border-radius: 6px;
+  background: #fff;
+  color: #000;
+  font-weight: 700;
+  box-shadow: none;
+}
+
+/* Footers: the look's tray. */
+.pb-screen.pb-m .bar,
+.pb-screen.pb-m .pfoot {
+  background: var(--m-tray) !important;
+  border-top: 0 !important;
+  box-shadow: var(--m-divider);
+  backdrop-filter: var(--m-column-blur, none);
+}
+
+/* The info page: its sections the look's cells, the histogram in the look's well. */
+.pb-screen.pb-m .info-sec {
+  left: 18px !important;
+  width: 684px !important;
+  border-top: 0 !important;
+  border-radius: 11px;
+  padding: 8px 14px 7px !important;
+  box-sizing: border-box;
+  background: var(--m-cell);
+  box-shadow: var(--m-cell-edge);
+}
+.fm-look-fujimod .pb-screen.pb-m .info-sec {
+  left: 0 !important;
+  width: 720px !important;
+  padding: 8px 18px 7px !important;
+}
+.pb-screen.pb-m .info-grid > div {
+  border-bottom-color: var(--m-separator, rgb(255 255 255 / 0.12)) !important;
+}
+.pb-screen.pb-m .info-side {
+  border-right-color: var(--m-separator, rgb(255 255 255 / 0.2)) !important;
 }
 .pb-screen.pb-m .histbox {
   border: 0;
+  border-radius: 11px;
+  overflow: hidden;
   background: var(--m-well);
   box-shadow: var(--m-well-edge);
 }
 .pb-screen.pb-m .histbox svg rect {
   fill: transparent;
 }
-.pb-screen.pb-m .info-sec {
-  border-top: 0 !important;
-  background: var(--m-cell);
-  box-shadow: var(--m-cell-edge);
+.pb-screen.pb-m .info-thumb {
+  border-radius: 11px;
 }
-.pb-screen.pb-m .shade {
-  background: rgb(0 0 0 / 0.3) !important;
-}
-.pb-screen.pb-m .ring,
-.pb-screen.pb-m .rth.cur {
-  border: 0;
-  outline: 0;
-  box-shadow: var(--m-focus-ring, var(--m-focus-edge));
-}
+
+/* Focus on a thumbnail: the look's focus ring. */
 .pb-screen.pb-m .ring {
   left: -3px;
   top: -3px;
   right: -3px;
   bottom: -3px;
+  border: 0;
+  border-radius: 11px;
+  box-shadow: var(--m-focus-edge);
 }
-/* Rounded looks round the playback surfaces as the editor rounds its own. */
-.pb-screen.pb-m .pill,
-.pb-screen.pb-m .gcard,
-.pb-screen.pb-m .panel.popup,
-.pb-screen.pb-m .toast,
-.pb-screen.pb-m .info-sec,
-.pb-screen.pb-m .histbox {
-  border-radius: 8px !important;
+.pb-screen.pb-m .rth {
+  border-radius: 7px;
 }
-.pb-screen.pb-m .chip,
-.pb-screen.pb-m .stripcap,
-.pb-screen.pb-m .badge,
-.pb-screen.pb-m .k,
-.pb-screen.pb-m .ring {
-  border-radius: 6px;
+.pb-screen.pb-m .rth.cur {
+  outline: 0;
+  box-shadow: var(--m-focus-ring, var(--m-focus-edge));
+}
+
+/* Square corners where the editor's are: the Fujimod menu look, and ROUNDED
+   CORNERS off. Round marks stay round. */
+:is(.fm-look-fujimod, .fm-square) .pb-screen.pb-m.pb-m *:not(.rounded-full):not(.fm-round) {
+  border-radius: 0 !important;
 }
 
 /* ---- The editor over the playback screen ---- */
@@ -355,4 +596,12 @@
 }
 .playback-page .pb-intro kbd {
   margin-right: 0;
+}
+
+/* The editor's frame is only its type context: no page padding or margins. */
+.playback-page .pbe-frame {
+  width: auto;
+  margin: 0;
+  padding: 0;
+  background: none;
 }
