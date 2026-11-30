@@ -60,8 +60,8 @@ const LOOKS = {
     --m-key-edge: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -1px 0 rgb(0 0 0 / 0.7), 0 1px 2px rgb(0 0 0 / 0.8);
     --m-key-focus: inset 0 1px 0 rgb(255 255 255 / 0.4), 0 0 0 2px #fff;`,
 };
-type Look = keyof typeof LOOKS;
-const LOOK_NAMES: [Look, string][] = [
+export type Look = keyof typeof LOOKS;
+export const LOOK_NAMES: [Look, string][] = [
   ['glass', 'Glass'],
   ['contrast', 'High contrast'],
   ['fujimod', 'Fujimod menu'],
@@ -70,7 +70,7 @@ const LOOK_NAMES: [Look, string][] = [
 /* Glass has three dials: OPACITY (how much of the photo shows through),
    CONTRAST (how bright edges, focus and dividers are) and LIGHTNESS (how light
    the glass itself is, from smoked to pale gray). */
-function glassVars(opacity: number, contrast: number, lightness: number): string {
+export function glassVars(opacity: number, contrast: number, lightness: number): string {
   const mix = (a: number, b: number, t: number) => +(a + (b - a) * t).toFixed(3);
   /* A surface's gray: its dark shade at LIGHTNESS 0, a light gray at 100. */
   const gray = (dark: number, blue = 0) => {
@@ -106,7 +106,7 @@ function glassVars(opacity: number, contrast: number, lightness: number): string
     /* MARK COLOR CHOICES: a dark plate under mark-colored text, as the iPhone camera's chosen zoom. */
     --m-mark-plate: rgb(44 44 46 / 0.92); --m-mark-ink: #ff9f0a;`;
 }
-const GLASS_DEFAULT = { opacity: 0.35, contrast: 0.6, lightness: 0 };
+export const GLASS_DEFAULT = { opacity: 0.35, contrast: 0.6, lightness: 0 };
 
 const STYLE_OPTIONS = `
 .fm-mark-chosen .fm-screen { --m-chosen: var(--m-mark-plate); --m-chosen-ink: var(--m-mark-ink); }
@@ -153,6 +153,33 @@ const [opacity, setOpacity] = createSignal(GLASS_DEFAULT.opacity);
 const [contrast, setContrast] = createSignal(GLASS_DEFAULT.contrast);
 const [lightness, setLightness] = createSignal(GLASS_DEFAULT.lightness);
 
+/** Sets the page's look, as its switches do: for a page that offers its own switches. */
+export const setDesignLook = {
+  look: setLook,
+  rounded: setRounded,
+  uppercase: setUpper,
+  mark: setMarkChosen,
+  stepped: setStepped,
+  opacity: setOpacity,
+  contrast: setContrast,
+  lightness: setLightness,
+};
+
+/** The classes that give every .fm-screen inside an element the chosen look. */
+export function lookClass(): string {
+  return `${rounded() ? '' : 'fm-square'} ${upper() ? 'fm-upper' : ''} ${markChosen() ? 'fm-mark-chosen' : ''} fm-look-${look()}`;
+}
+
+/** The style sheets lookClass() needs, once per page. */
+export function LookStyles() {
+  return (
+    <>
+      <style>{STYLE_OPTIONS}</style>
+      <style>{`.fm-look-glass .fm-screen {${glassVars(opacity(), contrast(), lightness())} }`}</style>
+    </>
+  );
+}
+
 /** The look the page's switches chose, for screens drawn outside CSS. */
 export function designLook() {
   return {
@@ -171,10 +198,9 @@ export function DesignFrame(props: { title: string; children: JSX.Element }) {
   onSettled(loadCalibration);
   return (
     <div
-      class={`design-frame touch-manipulation bg-[#111] px-[12px] py-[16px] font-sans text-[15px] text-[#ddd] ${rounded() ? '' : 'fm-square'} ${upper() ? 'fm-upper' : ''} ${markChosen() ? 'fm-mark-chosen' : ''} fm-look-${look()}`}
+      class={`design-frame touch-manipulation bg-[#111] px-[12px] py-[16px] font-sans text-[15px] text-[#ddd] ${lookClass()}`}
     >
-      <style>{STYLE_OPTIONS}</style>
-      <style>{`.fm-look-glass .fm-screen {${glassVars(opacity(), contrast(), lightness())} }`}</style>
+      <LookStyles />
       <h1 class="mb-[12px] text-[22px] font-semibold">{props.title}</h1>
       <div class="mb-[14px] flex flex-wrap gap-[8px]">
         <Toggle label="Rounded corners" on={rounded()} set={setRounded} />

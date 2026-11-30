@@ -57,7 +57,6 @@ import {
   MIX,
   PICTURE_LEFT,
   RAIL,
-  RAWS,
   RAW_DEFAULT,
   RAW_OPTIONS,
   RECIPE_SETTINGS,
@@ -1254,7 +1253,7 @@ export function UnifiedEditor(props: { s: UnifiedState; set: (s: UnifiedState) =
           film={shown().film}
           recipe={shown().recipe}
           filmOnly={s().filmOnly}
-          crop={s().mode === 'raw' ? s().crop : 0}
+          frame={s().mode === 'raw' ? s().raws[s().crop - 1] : undefined}
           compare={compareTarget()}
         />
 
@@ -1464,14 +1463,14 @@ export function UnifiedEditor(props: { s: UnifiedState; set: (s: UnifiedState) =
                     >
                       <div class="flex min-w-0 grow flex-col gap-[2px]">
                         <span class="truncate text-[18px] leading-none font-semibold text-white">
-                          {RAWS[s().crop - 1].name}
+                          {s().raws[s().crop - 1].name}
                         </span>
                         <span class="truncate text-[13px] leading-none text-white/60 tabular-nums">
-                          {RAWS[s().crop - 1].info}
+                          {s().raws[s().crop - 1].info}
                         </span>
                       </div>
                       <span class="shrink-0 text-[16px] leading-none text-white/70 tabular-nums">
-                        {s().crop}/{RAWS.length}
+                        {s().crop}/{s().raws.length}
                       </span>
                     </div>
                     {/* The conversion's settings and actions, as a grid of menu rows: the arrows
@@ -1926,7 +1925,7 @@ export function UnifiedEditor(props: { s: UnifiedState; set: (s: UnifiedState) =
 
                     <Scope
                       film={shown().film}
-                      crop={s().mode === 'raw' ? s().crop : 0}
+                      frame={s().mode === 'raw' ? s().raws[s().crop - 1] : undefined}
                       chosen={s().primary}
                       choose={(primary) =>
                         update({ ...s(), primary, focus: { kind: 'film-mix', row: 0 } })

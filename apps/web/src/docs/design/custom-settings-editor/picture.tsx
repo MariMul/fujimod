@@ -7,7 +7,6 @@ import {
   H,
   LEVELS,
   NEUTRAL_KNOTS,
-  RAWS,
   W,
   ZERO_TILT,
   axis,
@@ -18,6 +17,7 @@ import {
   handlesOf,
   mixMatrix,
   type Film,
+  type RawFrame,
   type RecipeValues,
 } from './model';
 
@@ -29,11 +29,12 @@ export interface Source {
 
 export const DECODE = Array.from({ length: 256 }, (_, v) => decode(v / 255));
 
-const sources = new Map<number, Promise<Source>>();
+const sources = new Map<string, Promise<Source>>();
 
-/** Crop 0 is live view; crop n is RAWS[n - 1]. */
-export function source(crop = 0): Promise<Source> {
-  const cached = sources.get(crop);
+/** Live view without a frame; a RAW file's picture with one. */
+export function source(raw?: RawFrame): Promise<Source> {
+  const key = raw ? `${raw.src ?? ''}|${raw.zoom}|${raw.x}|${raw.y}` : '';
+  const cached = sources.get(key);
   if (cached) return cached;
   const promise = new Promise<Source>((resolve) => {
     const image = new Image();
@@ -43,7 +44,6 @@ export function source(crop = 0): Promise<Source> {
       canvas.height = H;
       const context = canvas.getContext('2d');
       if (!context) throw new Error('No 2D context');
-      const raw = RAWS[crop - 1];
       const scale = Math.max(W / image.width, H / image.height) * (raw?.zoom ?? 1);
       const w = image.width * scale;
       const h = image.height * scale;
@@ -62,9 +62,9 @@ export function source(crop = 0): Promise<Source> {
       const peak = Math.max(1, ...histogram);
       resolve({ pixels, histogram: histogram.map((n) => Math.sqrt(n / peak)) });
     };
-    image.src = PHOTO;
+    image.src = raw?.src ?? PHOTO;
   });
-  sources.set(crop, promise);
+  sources.set(key, promise);
   return promise;
 }
 
@@ -247,11 +247,11 @@ function Canvas(props: {
   film: Film;
   recipe: RecipeValues;
   filmOnly: boolean;
-  crop: number;
+  frame?: RawFrame;
   style?: JSX.CSSProperties;
 }) {
   let canvas: HTMLCanvasElement | undefined;
-  const [src, setSrc] = createSignal<{ crop: number; source: Source }>();
+  const [src, setSrc] = createSignal<{ frame?: RawFrame; source: Source }>();
   let frame = 0;
   /* One output buffer for the canvas's life, and what was last developed into it: moving the
      focus or opening a section changes neither, and develops nothing. */
@@ -259,9 +259,9 @@ function Canvas(props: {
   let last: readonly unknown[] = [];
 
   createEffect(
-    () => props.crop,
-    (crop) => {
-      void source(crop).then((s) => setSrc({ crop, source: s }));
+    () => props.frame,
+    (frame) => {
+      void source(frame).then((s) => setSrc({ frame, source: s }));
     },
   );
 
@@ -299,19 +299,24 @@ export function Picture(props: {
   film: Film;
   recipe: RecipeValues;
   filmOnly: boolean;
-  crop: number;
+  frame?: RawFrame;
   compare?: { film: Film; recipe: RecipeValues; split: number };
 }) {
   return (
     <>
-      <Canvas film={props.film} recipe={props.recipe} filmOnly={props.filmOnly} crop={props.crop} />
+      <Canvas
+        film={props.film}
+        recipe={props.recipe}
+        filmOnly={props.filmOnly}
+        frame={props.frame}
+      />
       <Show when={props.compare}>
         {(c) => (
           <Canvas
             film={c().film}
             recipe={c().recipe}
             filmOnly={props.filmOnly}
-            crop={props.crop}
+            frame={props.frame}
             style={{ 'clip-path': `inset(0 0 0 ${c().split}px)` }}
           />
         )}

@@ -1045,7 +1045,18 @@ export function settingValueName(setting: RecipeSetting, recipe: RecipeValues): 
 
 /* ---- RAW conversion -------------------------------------------------------------- */
 
-export const RAWS = [
+/** A RAW file in RAW CONVERSION's strip: its picture is `src` (the built-in
+ * scene when absent), cropped around (x, y) at `zoom`. */
+export interface RawFrame {
+  name: string;
+  info: string;
+  zoom: number;
+  x: number;
+  y: number;
+  src?: string;
+}
+
+export const RAWS: readonly RawFrame[] = [
   { name: 'DSCF0412.RAF', zoom: 1.8, x: 0.62, y: 0.42, info: 'f/2.8 · 1/500 · ISO 200' },
   { name: 'DSCF0413.RAF', zoom: 2.2, x: 0.18, y: 0.5, info: 'f/4 · 1/250 · ISO 400' },
   { name: 'DSCF0415.RAF', zoom: 1.5, x: 0.4, y: 0.2, info: 'f/5.6 · 1/1000 · ISO 200' },
@@ -1251,7 +1262,9 @@ export interface FilmSwitchModalState {
 
 export interface UnifiedState {
   mode: 'live' | 'raw';
-  /** Active RAW frame (1..RAWS.length) when mode === 'raw'. */
+  /** RAW CONVERSION's files. */
+  raws: readonly RawFrame[];
+  /** Active RAW frame (1..raws.length) when mode === 'raw'. */
   crop: number;
   raw: number[];
   created: number;
@@ -1420,6 +1433,7 @@ export function createInitialState(over: Partial<UnifiedState> = {}): UnifiedSta
   const recipe = over.recipe ? { ...over.recipe } : { ...BASE_RECIPE };
   return {
     mode: 'live',
+    raws: RAWS,
     crop: 1,
     raw: [...RAW_DEFAULT],
     created: 0,
@@ -2325,7 +2339,7 @@ export function press(s: UnifiedState, key: CameraKey): UnifiedState {
   if (f.kind === 'raw') {
     if (f.item === 'strip') {
       if (key === 'ok') return { ...s, focus: { kind: 'raw', item: 'create' } };
-      return { ...s, crop: Math.max(1, Math.min(RAWS.length, s.crop + step)), created: 0 };
+      return { ...s, crop: Math.max(1, Math.min(s.raws.length, s.crop + step)), created: 0 };
     }
     if (key === 'left' || key === 'right') return { ...s, focus: gridSide(f, step) };
     if (key !== 'ok') return s;

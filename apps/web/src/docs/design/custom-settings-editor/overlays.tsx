@@ -7,7 +7,6 @@ import { DETAIL } from '../../../design/materials';
 import {
   PICTURE_LEFT,
   PICTURE_WIDTH,
-  RAWS,
   activeFilmEntry,
   applyReflectModalChoice,
   applySwitchModalChoice,
@@ -125,7 +124,7 @@ export function RawStrip(props: { s: UnifiedState; update: (s: UnifiedState) => 
           transition: 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)',
         }}
       >
-        <For each={RAWS}>
+        <For each={s().raws}>
           {(raw, i) => {
             const chosen = () => s().crop === i() + 1;
             return (
@@ -146,7 +145,7 @@ export function RawStrip(props: { s: UnifiedState; update: (s: UnifiedState) => 
                   style={{
                     width: `${w}px`,
                     height: `${h}px`,
-                    'background-image': `url(${PHOTO})`,
+                    'background-image': `url(${raw.src ?? PHOTO})`,
                     'background-size': `${raw.zoom * 100}% auto`,
                     'background-position': `${raw.x * 100}% ${raw.y * 100}%`,
                     opacity: chosen() ? 1 : 0.55,
