@@ -123,6 +123,8 @@ const AMBER = EDITED;
 const ROW_H = 48;
 const ICON_COL = 44;
 const ROW_INSET = { top: 4, bottom: 4, right: 4 };
+/** The extra height a row takes to name its setting over the control. */
+const ROW_NAME = 18;
 
 /** The Fujimod look draws each row as one plate the full width of the column,
  * which takes the focus; the other looks leave the focus to the control's card. */
@@ -775,6 +777,8 @@ function SettingRow(props: {
   first: boolean;
   s: UnifiedState;
   update: (s: UnifiedState) => void;
+  /** Writes the setting's name over its control, as a menu row names its setting. */
+  named?: boolean;
 }) {
   const isWb = props.setting.id === 'wb';
   const width = () => controlWidth() - (isWb ? SHIFT_READOUT : 0);
@@ -823,7 +827,7 @@ function SettingRow(props: {
       data-focused={focused() ? '' : undefined}
       class="relative flex items-center"
       style={{
-        height: `${ROW_H}px`,
+        height: `${ROW_H + (props.named ? ROW_NAME : 0)}px`,
         'padding-right': `${ROW_INSET.right}px`,
         ...(fujimod() ? CELL(focused()) : {}),
       }}
@@ -857,27 +861,57 @@ function SettingRow(props: {
           />
         </Show>
       </div>
-      <Show
-        when={props.setting.kind === 'slider' ? (props.setting as SliderSetting) : undefined}
-        fallback={
-          <Choice
-            items={items}
-            value={props.s.recipe[props.setting.id] ?? 0}
-            width={width()}
-            height={controlHeight}
-            focused={focused()}
-            changed={!fujimod() && changed()}
-            bare={fujimod()}
-            pick={pick}
-            onFocus={focus}
-          />
-        }
-      >
-        {(slider) => (
-          <Show
-            when={designLook().stepped === 'slider'}
-            fallback={
-              <Dial
+      <div class={props.named ? 'flex flex-col justify-center self-stretch' : 'contents'}>
+        <Show when={props.named}>
+          <span
+            class="fm-row-name truncate pl-[12px] text-[14px] leading-none tracking-[0.04em]"
+            style={{
+              width: `${width()}px`,
+              'padding-top': '6px',
+              color: focused() ? '#fff' : 'rgb(255 255 255 / 0.6)',
+            }}
+          >
+            {props.setting.name}
+          </span>
+        </Show>
+        <Show
+          when={props.setting.kind === 'slider' ? (props.setting as SliderSetting) : undefined}
+          fallback={
+            <Choice
+              items={items}
+              value={props.s.recipe[props.setting.id] ?? 0}
+              width={width()}
+              height={controlHeight}
+              focused={focused()}
+              changed={!fujimod() && changed()}
+              bare={fujimod()}
+              pick={pick}
+              onFocus={focus}
+            />
+          }
+        >
+          {(slider) => (
+            <Show
+              when={designLook().stepped === 'slider'}
+              fallback={
+                <Dial
+                  value={props.s.recipe[slider().id] ?? 0}
+                  min={0}
+                  max={slider().steps.length - 1}
+                  step={1}
+                  zero={Math.max(0, slider().steps.indexOf(0))}
+                  format={(i) => fmtStep(slider().steps[i])}
+                  width={width()}
+                  height={controlHeight}
+                  focused={focused()}
+                  changed={changed()}
+                  bare={fujimod()}
+                  set={pick}
+                  onFocus={focus}
+                />
+              }
+            >
+              <Slider
                 value={props.s.recipe[slider().id] ?? 0}
                 min={0}
                 max={slider().steps.length - 1}
@@ -892,26 +926,10 @@ function SettingRow(props: {
                 set={pick}
                 onFocus={focus}
               />
-            }
-          >
-            <Slider
-              value={props.s.recipe[slider().id] ?? 0}
-              min={0}
-              max={slider().steps.length - 1}
-              step={1}
-              zero={Math.max(0, slider().steps.indexOf(0))}
-              format={(i) => fmtStep(slider().steps[i])}
-              width={width()}
-              height={controlHeight}
-              focused={focused()}
-              changed={changed()}
-              bare={fujimod()}
-              set={pick}
-              onFocus={focus}
-            />
-          </Show>
-        )}
-      </Show>
+            </Show>
+          )}
+        </Show>
+      </div>
       {/* WB SHIFT at the row's right end: red over blue, dim until the balance is shifted. */}
       <Show when={isWb}>
         <button
@@ -938,9 +956,66 @@ function SettingRow(props: {
   );
 }
 
+/* ---- Key hints as a bar ------------------------------------------------------------ */
+
+interface BarHint {
+  glyph: string;
+  label: string;
+  /** The mode the key toggles is on. */
+  on?: boolean;
+  /** Starts the group at the bar's right end. */
+  end?: boolean;
+  tap: () => void;
+}
+
+/** The key hints along the picture's bottom edge, as the camera's playback footer: each
+ * key outlined, its action beside it; what is switched on in the mark color. */
+function HintBar(props: { left: number; hints: BarHint[] }) {
+  return (
+    <div
+      class="fm-hintbar absolute right-0 bottom-0 flex h-[44px] items-center gap-[20px] px-[16px] whitespace-nowrap"
+      style={{
+        left: `${props.left}px`,
+        background: 'var(--m-tray)',
+        'box-shadow': 'var(--m-divider)',
+        color: 'rgb(255 255 255 / 0.8)',
+      }}
+    >
+      <For each={props.hints}>
+        {(hint) => (
+          <button
+            type="button"
+            class={`flex items-center gap-[7px] text-[18px] leading-none tracking-[0.03em] ${hint.end ? 'ml-auto' : ''}`}
+            style={{ color: hint.on ? 'var(--m-mark)' : undefined }}
+            onClick={(e) => {
+              e.stopPropagation();
+              hint.tap();
+            }}
+          >
+            <span
+              class="fm-key flex h-[24px] min-w-[26px] items-center justify-center rounded-[4px] px-[5px] text-[15px] leading-none font-medium"
+              style={{ 'box-shadow': 'inset 0 0 0 1.5px currentColor' }}
+            >
+              {hint.glyph}
+            </span>
+            {hint.label}
+          </button>
+        )}
+      </For>
+    </div>
+  );
+}
+
 /* ---- Main Unified Editor --------------------------------------------------------- */
 
-export function UnifiedEditor(props: { s: UnifiedState; set: (s: UnifiedState) => void }) {
+export function UnifiedEditor(props: {
+  s: UnifiedState;
+  set: (s: UnifiedState) => void;
+  /** Names every setting row over its control, not only in the card over the picture. */
+  rowNames?: boolean;
+  /** The key hints as a bar along the picture's bottom edge, keys outlined, instead of chips. */
+  hintBar?: boolean;
+}) {
   const s = () => props.s;
   const update = (next: UnifiedState) => props.set(next);
   const histogram = useHistogram();
@@ -2086,6 +2161,7 @@ export function UnifiedEditor(props: { s: UnifiedState; set: (s: UnifiedState) =
                                 first={i() === 0}
                                 s={s()}
                                 update={update}
+                                named={props.rowNames}
                               />
                             )}
                           </For>
@@ -2115,6 +2191,8 @@ export function UnifiedEditor(props: { s: UnifiedState; set: (s: UnifiedState) =
             !s().picker &&
             !s().qr &&
             !s().control &&
+            /* Named rows already say which setting has the focus and its value. */
+            !(props.rowNames && s().focus.kind === 'setting') &&
             hudTitle()
           }
         >
@@ -2158,50 +2236,108 @@ export function UnifiedEditor(props: { s: UnifiedState; set: (s: UnifiedState) =
             !s().control
           }
         >
-          <div class="absolute right-[10px] bottom-[10px] flex flex-col items-end gap-[6px]">
-            <Show when={okLabel()}>
-              {(label) => (
-                <KeyHint glyph="OK" label={label()} tap={() => update(press(s(), 'ok'))} />
-              )}
-            </Show>
-            <Show when={!s().fullCurve}>
-              <div class="flex gap-[6px]">
-                <Show when={focusedSetting()?.id === 'wb' && !s().compare}>
+          <Show when={props.hintBar}>
+            <HintBar
+              left={PICTURE_LEFT}
+              hints={[
+                ...(okLabel()
+                  ? [{ glyph: 'OK', label: okLabel() ?? '', tap: () => update(press(s(), 'ok')) }]
+                  : []),
+                ...(s().fullCurve
+                  ? []
+                  : [
+                      ...(focusedSetting()?.id === 'wb' && !s().compare
+                        ? [
+                            {
+                              glyph: 'Fn',
+                              label: 'WB SHIFT',
+                              tap: () =>
+                                update({
+                                  ...s(),
+                                  filmOnly: false,
+                                  wbShift: {
+                                    open: true,
+                                    from: [s().recipe.shiftR, s().recipe.shiftB] as [
+                                      number,
+                                      number,
+                                    ],
+                                  },
+                                }),
+                            },
+                          ]
+                        : []),
+                      ...((isInFilmArea(s().focus) || s().filmOnly) && !s().compare
+                        ? [
+                            {
+                              glyph: 'Fn',
+                              label: 'FILM ONLY',
+                              on: s().filmOnly,
+                              tap: () => update({ ...s(), filmOnly: !s().filmOnly }),
+                            },
+                          ]
+                        : []),
+                      {
+                        glyph: 'Q',
+                        label: 'A|B',
+                        on: Boolean(s().compare),
+                        end: true,
+                        tap: () => update(press(s(), 'q')),
+                      },
+                      {
+                        glyph: '▶',
+                        label: s().mode === 'raw' ? 'LIVE' : 'RAW',
+                        tap: () => update(press(s(), 'play')),
+                      },
+                    ]),
+              ]}
+            />
+          </Show>
+          <Show when={!props.hintBar}>
+            <div class="absolute right-[10px] bottom-[10px] flex flex-col items-end gap-[6px]">
+              <Show when={okLabel()}>
+                {(label) => (
+                  <KeyHint glyph="OK" label={label()} tap={() => update(press(s(), 'ok'))} />
+                )}
+              </Show>
+              <Show when={!s().fullCurve}>
+                <div class="flex gap-[6px]">
+                  <Show when={focusedSetting()?.id === 'wb' && !s().compare}>
+                    <KeyHint
+                      glyph="Fn"
+                      label="WB SHIFT"
+                      tap={() =>
+                        update({
+                          ...s(),
+                          filmOnly: false,
+                          wbShift: { open: true, from: [s().recipe.shiftR, s().recipe.shiftB] },
+                        })
+                      }
+                    />
+                  </Show>
+                  <Show when={(isInFilmArea(s().focus) || s().filmOnly) && !s().compare}>
+                    <KeyHint
+                      glyph="Fn"
+                      label="FILM ONLY"
+                      accent={s().filmOnly}
+                      tap={() => update({ ...s(), filmOnly: !s().filmOnly })}
+                    />
+                  </Show>
                   <KeyHint
-                    glyph="Fn"
-                    label="WB SHIFT"
-                    tap={() =>
-                      update({
-                        ...s(),
-                        filmOnly: false,
-                        wbShift: { open: true, from: [s().recipe.shiftR, s().recipe.shiftB] },
-                      })
-                    }
+                    glyph="Q"
+                    label="A|B"
+                    accent={Boolean(s().compare)}
+                    tap={() => update(press(s(), 'q'))}
                   />
-                </Show>
-                <Show when={(isInFilmArea(s().focus) || s().filmOnly) && !s().compare}>
                   <KeyHint
-                    glyph="Fn"
-                    label="FILM ONLY"
-                    accent={s().filmOnly}
-                    tap={() => update({ ...s(), filmOnly: !s().filmOnly })}
+                    glyph="▶"
+                    label={s().mode === 'raw' ? 'LIVE' : 'RAW'}
+                    accent={s().mode === 'raw'}
+                    tap={() => update(press(s(), 'play'))}
                   />
-                </Show>
-                <KeyHint
-                  glyph="Q"
-                  label="A|B"
-                  accent={Boolean(s().compare)}
-                  tap={() => update(press(s(), 'q'))}
-                />
-                <KeyHint
-                  glyph="▶"
-                  label={s().mode === 'raw' ? 'LIVE' : 'RAW'}
-                  accent={s().mode === 'raw'}
-                  tap={() => update(press(s(), 'play'))}
-                />
-              </div>
-            </Show>
-          </div>
+                </div>
+              </Show>
+            </div>
+          </Show>
         </Show>
       </div>
 

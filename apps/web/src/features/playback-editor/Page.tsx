@@ -279,7 +279,12 @@ export default function PlaybackEditorFeature() {
                     class={`design-frame pbe-frame font-sans text-[15px] text-[#ddd]${chosen().family === 'playback' ? ' pbe-pb' : ''}`}
                   >
                     <CameraScreen>
-                      <UnifiedEditor s={s()} set={update} />
+                      <UnifiedEditor
+                        s={s()}
+                        set={update}
+                        rowNames={chosen().family === 'playback'}
+                        hintBar={chosen().family === 'playback'}
+                      />
                     </CameraScreen>
                   </div>
                 </div>
