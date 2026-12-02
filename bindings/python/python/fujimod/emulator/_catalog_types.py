@@ -579,6 +579,7 @@ class BlockDeviceVariant29(TypedDict, total=False):
 class BlockDeviceVariant3(TypedDict, total=False):
     basis: NotRequired[str | None]
     clear_bits: NotRequired[list[HardwareDisplayStatusBits]]
+    converted_osd: NotRequired[ConvertedOsd | None]
     frame_basis: NotRequired[str | None]
     handshake_ticks: NotRequired[int | None]
     model: Required[Literal["display"]]
@@ -905,6 +906,7 @@ class BlockDeviceVariant74(TypedDict, total=False):
 class BlockDeviceVariant75(TypedDict, total=False):
     basis: Required[str]
     model: Required[Literal["renderer"]]
+    preserve_rgba8_pixmap_words: NotRequired[bool | None]
 
 
 class BlockDeviceVariant76(TypedDict, total=False):
@@ -2569,6 +2571,9 @@ type ControlRole = Literal["command_control"]
 
 
 type ControlSurface = Literal["top", "rear", "front", "bottom", "lens", "left", "right"]
+
+
+type ConvertedOsd = Literal["bgra8888_straight", "abgr8888_premultiplied"]
 
 
 class CoprocessorWrite(TypedDict, total=False):
@@ -5970,6 +5975,7 @@ class ResetResultQuery(TypedDict, total=False):
 class ResetRtc(TypedDict, total=False):
     commit_value: Required[int]
     control: Required[int]
+    idempotent_retained_commit: NotRequired[bool]
     initial_control: Required[int]
     initial_seconds: Required[int]
     read_high: Required[int]
@@ -5977,6 +5983,7 @@ class ResetRtc(TypedDict, total=False):
     retained_valid_mask: Required[int]
     stage_high: Required[int]
     stage_low: Required[int]
+    stage_readback: NotRequired[bool]
     strobe: Required[ResetStrobe]
     ticks_per_second: Required[int]
     valid_mask: Required[int]
@@ -6164,11 +6171,26 @@ class ResetWords(TypedDict, total=False):
     value: Required[int]
 
 
+class ResetXp4SensorExposure(TypedDict, total=False):
+    gain_register: Required[int]
+    programmed_register: Required[int]
+    readout_lines: Required[list[list[int]]]
+    readout_register: Required[int]
+    reference_lines: Required[int]
+    shutter_register: Required[int]
+    still_permille: Required[int]
+
+
 class ResetXp4StillDevelop(TypedDict, total=False):
     basis: Required[str]
     file_site: NotRequired[list[int] | None]
     min_lines: Required[int]
     optical_black: Required[list[int]]
+    optical_black_level: NotRequired[int | None]
+    sensor_daylight: NotRequired[list[int] | None]
+    sensor_exposure: NotRequired[ResetXp4SensorExposure | None]
+    statistics_cell_samples: NotRequired[int | None]
+    still_statistics_cell_samples: NotRequired[int | None]
 
 
 class ResetXp4StorageDmaAudio(TypedDict, total=False):
@@ -6387,6 +6409,7 @@ type RunCpuBackend = Literal["unicorn", "dynarmic"]
 
 class RunDramAddressSpace(TypedDict, total=False):
     basis: Required[str]
+    bus_limit_bytes: NotRequired[int | None]
     limit_bytes: Required[int]
 
 

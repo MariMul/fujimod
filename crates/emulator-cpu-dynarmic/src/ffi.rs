@@ -103,11 +103,7 @@ unsafe extern "C" {
         rprofile: bool,
     ) -> *mut DynarmicInstance;
     pub fn dynarmic_destroy(inst: *mut DynarmicInstance);
-    pub fn dynarmic_set_translation_context(
-        inst: *mut DynarmicInstance,
-        value: u32,
-        vfp_enabled: bool,
-    );
+    pub fn dynarmic_set_translation_context(inst: *mut DynarmicInstance, value: u32);
     pub fn dynarmic_set_native_loop_acceleration(inst: *mut DynarmicInstance, enabled: bool);
     pub fn dynarmic_enable_thumb_access_fusion(inst: *mut DynarmicInstance);
     pub fn dynarmic_observe_stores(inst: *mut DynarmicInstance, enabled: bool);
@@ -173,5 +169,6 @@ unsafe extern "C" {
         crm: u32,
         opc2: u32,
     ) -> u32;
+    pub fn dynarmic_get_cpacr_guest_view(inst: *mut DynarmicInstance) -> u32;
     pub fn dynarmic_set_cache_ids(inst: *mut DynarmicInstance, l1d: u32, l1i: u32, l2: u32);
 }

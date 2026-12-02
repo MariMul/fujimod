@@ -68,7 +68,7 @@ typedef struct DynarmicInstance DynarmicInstance;
 DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile);
 void dynarmic_destroy(DynarmicInstance* inst);
 
-void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value, bool vfp_enabled);
+void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value);
 void dynarmic_set_native_loop_acceleration(DynarmicInstance* inst, bool enabled);
 void dynarmic_enable_thumb_access_fusion(DynarmicInstance* inst);
 void dynarmic_observe_stores(DynarmicInstance* inst, bool enabled);
@@ -108,6 +108,7 @@ void dynarmic_set_fpscr(DynarmicInstance* inst, uint32_t val);
 
 void dynarmic_set_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2, uint32_t val);
 uint32_t dynarmic_get_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2);
+uint32_t dynarmic_get_cpacr_guest_view(DynarmicInstance* inst);
 void dynarmic_set_cache_ids(DynarmicInstance* inst, uint32_t l1d, uint32_t l1i, uint32_t l2);
 
 #ifdef __cplusplus

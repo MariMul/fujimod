@@ -24,7 +24,22 @@ struct DynarmicInstance;
 
 class CP15Impl final : public Coprocessor {
 public:
-    explicit CP15Impl(DynarmicInstance* inst, bool rprofile) : instance(inst) {
+    static constexpr uint32_t A7ActlrMask = 0x1000fc40u;
+    static constexpr uint32_t A7ActlrSmp = 1u << 6;
+    static constexpr uint32_t A7NsacrNsSmp = 1u << 18;
+    // Cortex-A7 MPCore TRM DDI0464F 4.3.32/4.3.34: NSACR controls the
+    // Non-secure CPACR CP10/CP11 fields and can force ASEDIS/D32DIS to one.
+    static constexpr uint32_t A7CpacrMask = 0xc0f00000u;
+    static constexpr uint32_t A7CpacrAseDis = 1u << 31;
+    static constexpr uint32_t A7CpacrD32Dis = 1u << 30;
+    static constexpr uint32_t A7CpacrCp11 = 3u << 22;
+    static constexpr uint32_t A7CpacrCp10 = 3u << 20;
+    static constexpr uint32_t A7NsacrNsAseDis = 1u << 15;
+    static constexpr uint32_t A7NsacrNsD32Dis = 1u << 14;
+    static constexpr uint32_t A7NsacrCp11 = 1u << 11;
+    static constexpr uint32_t A7NsacrCp10 = 1u << 10;
+
+    explicit CP15Impl(DynarmicInstance* inst, bool rprofile) : instance(inst), rprofile(rprofile) {
         regs.fill(0);
         if (rprofile) {
             regs[encode(0, 0, 0, 0)] = 0x411fc153; // MIDR (ARM Cortex-R5 r1p3)
@@ -55,6 +70,14 @@ public:
         return 0;
     }
 
+    static std::uint64_t WriteACTLR(void* user_arg, std::uint32_t val, std::uint32_t);
+    static std::uint64_t ReadCPACR(void* user_arg, std::uint32_t, std::uint32_t);
+    static std::uint64_t WriteCPACR(void* user_arg, std::uint32_t val, std::uint32_t);
+
+    bool IsNonSecure() const;
+    uint32_t ReadGuestCPACR() const;
+    void WriteGuestCPACR(uint32_t value);
+
     std::optional<Callback> CompileInternalOperation(bool, unsigned, CoprocReg, CoprocReg, CoprocReg, unsigned) override {
         return std::nullopt;
     }
@@ -64,6 +87,12 @@ public:
         unsigned crm = static_cast<unsigned>(CRm);
         if (opc1 == 2 && crn == 0 && crm == 0 && opc2 == 0) {
             return Callback{ &WriteCSSELR, this };
+        }
+        if (!rprofile && opc1 == 0 && crn == 1 && crm == 0 && opc2 == 1) {
+            return Callback{ &WriteACTLR, this };
+        }
+        if (!rprofile && opc1 == 0 && crn == 1 && crm == 0 && opc2 == 2) {
+            return Callback{ &WriteCPACR, this };
         }
         size_t key = encode(opc1, crn, crm, opc2);
         return &regs[key];
@@ -76,6 +105,9 @@ public:
     CallbackOrAccessOneWord CompileGetOneWord(bool, unsigned opc1, CoprocReg CRn, CoprocReg CRm, unsigned opc2) override {
         unsigned crn = static_cast<unsigned>(CRn);
         unsigned crm = static_cast<unsigned>(CRm);
+        if (!rprofile && opc1 == 0 && crn == 1 && crm == 0 && opc2 == 2) {
+            return Callback{ &ReadCPACR, this };
+        }
         size_t key = encode(opc1, crn, crm, opc2);
         return &regs[key];
     }
@@ -97,6 +129,9 @@ public:
     }
 
     void Write(unsigned opc1, unsigned crn, unsigned crm, unsigned opc2, uint32_t val) {
+        if (!rprofile && opc1 == 0 && crn == 1 && crm == 0 && opc2 == 1) {
+            val &= A7ActlrMask; // Cortex-A7 ACTLR writable bits.
+        }
         regs[encode(opc1, crn, crm, opc2)] = val;
     }
 
@@ -106,6 +141,7 @@ public:
     }
 
     DynarmicInstance* instance;
+    bool rprofile;
     std::array<uint32_t, 16384> regs;
     std::array<uint32_t, 3> cache_ids{0x7000001a, 0x20000009, 0x7000003a};
 };
@@ -203,10 +239,8 @@ private:
     };
 
     std::optional<std::uint32_t> ReadCheckedCode(VAddr address);
-#if defined(__aarch64__)
     std::optional<Dynarmic::IR::A32RestoringDivision> MatchRestoringDivision(VAddr pc, uint32_t first);
     std::optional<Dynarmic::IR::A32CountedShift> MatchCountedShift(VAddr pc, uint32_t first);
-#endif
     std::optional<PrefetchedCode> prefetched_code;
     bool compiled_multiple_transfer = false;
     bool compiled_thumb_access = false;
@@ -228,12 +262,68 @@ struct DynarmicInstance {
     std::unique_ptr<Jit> jit;
     DynarmicExitReason exit_reason = DYNARMIC_EXIT_REASON_TIMEOUT;
     std::atomic<bool> stop_requested{false};
-    bool vfp_enabled = false;
     bool loop_acceleration = true;
     // Sorted A32 addresses whose entry the host observes: native blocks end
     // before them and exit there, so the host steps each one with its hooks.
     std::vector<std::uint32_t> watched_pcs;
 };
+
+std::uint64_t CP15Impl::WriteACTLR(void* user_arg, std::uint32_t val, std::uint32_t) {
+    auto self = static_cast<CP15Impl*>(user_arg);
+    const uint32_t cpsr = self->instance->jit->Cpsr();
+    const bool monitor = (cpsr & 0x1f) == 0x16;
+    const bool nonsecure = !monitor && (self->Read(0, 1, 1, 0) & 1) != 0;
+    uint32_t mask = A7ActlrMask;
+    if (nonsecure) {
+        // DDI0464F 4.3.34: NSACR.NS_SMP grants the Non-secure SMP bit;
+        // without it, Non-secure ACTLR writes are ignored.
+        mask = (self->Read(0, 1, 1, 2) & A7NsacrNsSmp) ? A7ActlrSmp : 0;
+    }
+    const uint32_t current = self->Read(0, 1, 0, 1);
+    self->Write(0, 1, 0, 1, (current & ~mask) | (val & mask));
+    return 0;
+}
+
+bool CP15Impl::IsNonSecure() const {
+    const uint32_t mode = instance->jit->Cpsr() & 0x1f;
+    // Monitor mode is Secure regardless of SCR.NS.
+    return mode != 0x16 && (Read(0, 1, 1, 0) & 1) != 0;
+}
+
+uint32_t CP15Impl::ReadGuestCPACR() const {
+    uint32_t value = Read(0, 1, 0, 2) & A7CpacrMask;
+    if (!IsNonSecure()) {
+        return value;
+    }
+    const uint32_t nsacr = Read(0, 1, 1, 2);
+    if ((nsacr & A7NsacrCp10) == 0) value &= ~A7CpacrCp10;
+    if ((nsacr & A7NsacrCp11) == 0) value &= ~A7CpacrCp11;
+    if ((nsacr & A7NsacrNsAseDis) != 0) value |= A7CpacrAseDis;
+    if ((nsacr & A7NsacrNsD32Dis) != 0) value |= A7CpacrD32Dis;
+    return value;
+}
+
+void CP15Impl::WriteGuestCPACR(uint32_t value) {
+    uint32_t writable = A7CpacrMask;
+    if (IsNonSecure()) {
+        const uint32_t nsacr = Read(0, 1, 1, 2);
+        if ((nsacr & A7NsacrCp10) == 0) writable &= ~A7CpacrCp10;
+        if ((nsacr & A7NsacrCp11) == 0) writable &= ~A7CpacrCp11;
+        if ((nsacr & A7NsacrNsAseDis) != 0) writable &= ~A7CpacrAseDis;
+        if ((nsacr & A7NsacrNsD32Dis) != 0) writable &= ~A7CpacrD32Dis;
+    }
+    const uint32_t current = Read(0, 1, 0, 2);
+    Write(0, 1, 0, 2, (current & ~writable) | (value & writable));
+}
+
+std::uint64_t CP15Impl::ReadCPACR(void* user_arg, std::uint32_t, std::uint32_t) {
+    return static_cast<CP15Impl*>(user_arg)->ReadGuestCPACR();
+}
+
+std::uint64_t CP15Impl::WriteCPACR(void* user_arg, std::uint32_t val, std::uint32_t) {
+    static_cast<CP15Impl*>(user_arg)->WriteGuestCPACR(val);
+    return 0;
+}
 
 extern "C" void fujimod_dynarmic_guard_transfer(std::uint64_t ctx, std::uint64_t word, std::uint64_t base) {
     UserCallbacksImpl::GuardTransfer(ctx, word, base);
@@ -242,7 +332,6 @@ extern "C" void fujimod_dynarmic_guard_transfer(std::uint64_t ctx, std::uint64_t
 constexpr uint32_t exit_before_instruction = 0x01000000;
 constexpr uint32_t max_block_instructions = 24;
 
-#if defined(__aarch64__)
 std::optional<Dynarmic::IR::A32CountedShift> UserCallbacksImpl::MatchCountedShift(VAddr pc, uint32_t first) {
     using Dynarmic::IR::A32CountedShift;
     constexpr uint32_t bytes = A32CountedShift::instruction_count * 4;
@@ -313,7 +402,6 @@ std::optional<Dynarmic::IR::A32RestoringDivision> UserCallbacksImpl::MatchRestor
     return A32RestoringDivision{static_cast<uint8_t>(remainder), static_cast<uint8_t>(divisor),
                                 static_cast<uint8_t>(place), static_cast<uint8_t>(quotient)};
 }
-#endif
 
 bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
     prefetched_code.reset();
@@ -422,7 +510,6 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
     }
     if (entry) compiled_multiple_transfer = false;
     const auto word = thumb ? std::nullopt : ReadCheckedCode(pc);
-#if defined(__aarch64__)
     if (word && instance->loop_acceleration) {
         if (auto counted_shift = MatchCountedShift(pc, *word)) {
             if (!entry) {
@@ -438,7 +525,6 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
             }
         }
     }
-#endif
     const auto consume_word = [&] {
         if (word) {
             prefetched_code = PrefetchedCode{pc, *word, std::nullopt};
@@ -452,7 +538,6 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
             static_cast<std::uint32_t>(pc))) {
         kind = 0;
     }
-    if (kind == 8) kind = instance->vfp_enabled ? 1 : 0;
     if (kind == 9 || kind == 10 || kind == 11) {
         // This affects dispatch only. The runtime proof checks the current
         // instruction bytes again before advancing the loop.
@@ -470,7 +555,6 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
     if (!entry) {
         if (pc - start.PC() < max_block_instructions * 4) {
             if (kind == 1) return consume_word();
-#if defined(__aarch64__)
             if (kind == 2 && !compiled_multiple_transfer
                 && (*word & (1 << 21)) == 0
                 && ((*word >> 12) & 15) != 15) {
@@ -487,7 +571,6 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
                     return consume_word();
                 }
             }
-#endif
         }
         ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
         return false;
@@ -633,9 +716,6 @@ DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb
     conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
     conf.check_halt_on_memory_access = true;
     conf.optimizations = conf.optimizations & ~Dynarmic::OptimizationFlag::ReturnStackBuffer;
-#if !defined(__aarch64__)
-    conf.optimizations = conf.optimizations & ~Dynarmic::OptimizationFlag::FastDispatch;
-#endif
     conf.enable_cycle_counting = true;
     conf.check_cycle_budget = true;
     conf.guard_native_writes = true;
@@ -660,11 +740,8 @@ void dynarmic_destroy(DynarmicInstance* inst) {
     }
 }
 
-void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value, bool vfp_enabled) {
-    inst->vfp_enabled = vfp_enabled;
-#if defined(__aarch64__)
+void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value) {
     inst->jit->SetTranslationContext(value);
-#endif
 }
 
 void dynarmic_set_native_loop_acceleration(DynarmicInstance* inst, bool enabled) {
@@ -686,9 +763,7 @@ void dynarmic_enable_thumb_access_fusion(DynarmicInstance* inst) {
 }
 
 void dynarmic_observe_stores(DynarmicInstance* inst, bool enabled) {
-#if defined(__aarch64__)
     inst->jit->ObserveStores(enabled);
-#endif
 }
 
 uint64_t dynarmic_access_ticks_remaining(DynarmicInstance* inst) {
@@ -701,12 +776,7 @@ uint64_t dynarmic_access_ticks_remaining(DynarmicInstance* inst) {
 }
 
 void dynarmic_set_store_guard(DynarmicInstance* inst, const volatile uint8_t* guard) {
-#if defined(__aarch64__)
     inst->jit->SetStoreGuard(guard);
-#else
-    (void)inst;
-    (void)guard;
-#endif
 }
 
 void dynarmic_read_gprs(DynarmicInstance* inst, uint32_t* values) {
@@ -868,6 +938,13 @@ void dynarmic_set_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint
 uint32_t dynarmic_get_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2) {
     if (inst && inst->cp15_impl) {
         return inst->cp15_impl->Read(opc1, crn, crm, opc2);
+    }
+    return 0;
+}
+
+uint32_t dynarmic_get_cpacr_guest_view(DynarmicInstance* inst) {
+    if (inst && inst->cp15_impl) {
+        return inst->cp15_impl->ReadGuestCPACR();
     }
     return 0;
 }

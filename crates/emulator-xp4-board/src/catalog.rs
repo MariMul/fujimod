@@ -279,6 +279,9 @@ impl Catalog {
             .or_else(|| self.body["dram_bytes"].as_u64())
             .ok_or("neither the body nor the firmware declares a DRAM size")?;
         out.insert("ram_size".into(), json!(ram));
+        if let Some(bus) = self.firmware["dram_address_space"]["bus_limit_bytes"].as_u64() {
+            out.insert("bus_dram_limit".into(), json!(bus));
+        }
         let mut labels = self.firmware["installation"]["entry_labels"]
             .as_object()
             .into_iter()
@@ -518,6 +521,20 @@ impl Catalog {
                     buffer
                 ]),
             );
+            // The sensor pulses its frame start line at every frame start,
+            // with no enable or status word.
+            match lines(command, "frame-start").as_slice() {
+                [] => {}
+                [line] => {
+                    out.insert("imaging_frame_start_pulse".into(), line.clone());
+                }
+                more => {
+                    return Err(format!(
+                        "the sensor command block declares {} frame start lines",
+                        more.len()
+                    ));
+                }
+            }
         }
         let usb_input = &board["usb_input"];
         if let Some(usb) = self.device("usb").filter(|_| usb_input.is_object()) {
@@ -857,11 +874,20 @@ impl Catalog {
         let declared = &self.board["xp4_still_develop"];
         let develop = declared.is_object() && fujimod_emulator_imaging::frame::still_path_real();
         if develop {
-            out.insert(
-                "imaging_still_scene".into(),
-                json!({"optical_black": declared["optical_black"],
-                "min_lines": declared["min_lines"]}),
-            );
+            let mut scene = json!({"optical_black": declared["optical_black"],
+                "min_lines": declared["min_lines"]});
+            for key in [
+                "sensor_daylight",
+                "statistics_cell_samples",
+                "still_statistics_cell_samples",
+                "sensor_exposure",
+                "optical_black_level",
+            ] {
+                if !declared[key].is_null() {
+                    scene[key] = declared[key].clone();
+                }
+            }
+            out.insert("imaging_still_scene".into(), scene);
         }
         let engines = self
             .with_device("still_engine")
@@ -1375,6 +1401,20 @@ mod tests {
         assert!(fields.contains_key("countdown_dials") && !fields.contains_key("adc_dials"));
     }
 
+    /// The X-T4 2.12 memory plan's FINE+RAW buffers lie above its 0xf0000000
+    /// processor DRAM space, so its bus masters reach DRAM to 4 GiB; the X-T3
+    /// declares no such buffers.
+    #[test]
+    fn xt4_bus_masters_reach_dram_above_the_processor_space() {
+        let xt4 = ResolvedConfiguration::bundled("xt4-212").unwrap();
+        let fields = Catalog::new(&xt4).unwrap().body_fields().unwrap();
+        assert_eq!(fields["ram_size"], json!(0xf000_0000u64));
+        assert_eq!(fields["bus_dram_limit"], json!(0x1_0000_0000u64));
+        let xt3 = ResolvedConfiguration::bundled("xt3-511").unwrap();
+        let fields = Catalog::new(&xt3).unwrap().body_fields().unwrap();
+        assert!(!fields.contains_key("bus_dram_limit"));
+    }
+
     #[test]
     fn xp4_bodies_take_the_jpeg_decoder_beside_the_encoder() {
         for id in ["xt3-511", "xt4-212"] {
@@ -1430,6 +1470,39 @@ mod tests {
                 "{base:#x} is plain register storage"
             );
         }
+    }
+
+    /// The X-T3 sensor pulses GIC 101 at every frame start; a definition
+    /// without a sensor command block has no pulse.
+    #[test]
+    fn xt3_sensor_pulses_its_frame_start_line() {
+        let mut fields = xt3().processor_fields().unwrap();
+        fields.extend(xt3().body_fields().unwrap());
+        assert_eq!(fields["imaging_frame_start_pulse"], 101);
+        assert_eq!(fields["imaging"][0][4], json!([102, 100]));
+        for (id, resolved) in xp4_configurations() {
+            let catalog = Catalog::new(&resolved).unwrap();
+            let mut fields = catalog.processor_fields().unwrap();
+            fields.extend(catalog.body_fields().unwrap());
+            assert_eq!(
+                fields.contains_key("imaging_frame_start_pulse"),
+                fields.contains_key("imaging"),
+                "{id}"
+            );
+        }
+    }
+
+    /// X-T3 5.11 movie recording expects one 1001/30000 s frame, 1801800
+    /// ticks at 54 MHz, and the MOVDC outputs keep the sensor's period.
+    #[test]
+    fn xt3_sensor_and_movdc_frames_share_the_movie_frame_period() {
+        let mut fields = xt3().processor_fields().unwrap();
+        fields.extend(xt3().body_fields().unwrap());
+        assert_eq!(fields["imaging"][1][0], 1_801_800);
+        assert_eq!(fields["imaging"][1][1], 450_450);
+        let movdc = fields["movdc"].as_array().unwrap();
+        assert_eq!(movdc.len(), 2);
+        assert!(movdc.iter().all(|output| output[3] == 1_801_800));
     }
 
     #[test]

@@ -125,7 +125,9 @@ extern "C" fn batch_instruction(word: u32) -> u32 {
         return 0;
     }
     if body & 0x0f00_0e10 == 0x0e00_0a00 {
-        return 8; // VFP data processing, gated by the translation context.
+        // VFP data processing. The host step checks FPEXC and the CPACR
+        // privilege, so a translation never depends on whether VFP is on.
+        return 0;
     }
     if body & 0x0fff_0fff == 0x010f_0000 && (body >> 12) & 15 != 15 {
         return 1;
@@ -222,6 +224,13 @@ extern "C" fn batch_instruction(word: u32) -> u32 {
     }
 }
 
+fn unprivileged_transfer_word(word: u32) -> bool {
+    let body = word & 0x0fff_ffff;
+    let single = body & 0x0c00_0000 == 0x0400_0000;
+    let extra = body & 0x0e00_0090 == 0x0000_0090 && body & 0x60 != 0;
+    word >> 28 != 15 && body & (1 << 24) == 0 && body & (1 << 21) != 0 && (single || extra)
+}
+
 struct FaultHook {
     id: usize,
     callback: unsafe fn(Fault, u64, i32, i64, *mut c_void) -> bool,
@@ -245,6 +254,9 @@ enum GuardedTransfer {
 const NATIVE_PAGES_PER_ACCESS: usize = 16;
 const NATIVE_SECTIONS_PER_ACCESS: usize = 8;
 const NATIVE_SECTION_SHIFT: u32 = 20;
+/// A native run that leaves at most this many entries of its budget, because
+/// the next block does not fit, steps them. A block holds at most 24.
+const NATIVE_TAIL_STEPS: u64 = 32;
 
 type TableDescriptors = [Option<(*const [u8; 4], u32)>; 2];
 
@@ -336,6 +348,33 @@ struct NativeReadWindow {
     additional_reads: u64,
 }
 
+/// Multiplicative hash for the host addresses that key the translation
+/// bookkeeping. The keys are never attacker chosen, so a keyed hash would only
+/// cost time on every translated word.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        // The multiply leaves the low bits of an aligned key zero, and the
+        // table indexes buckets by the low bits: rotate high bits down.
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+type AddressMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddressHasher>>;
+
 /// Most translated backing words have a single guest address. Allocate a
 /// list only when another mapping actually translates the same word.
 enum CompiledAddresses {
@@ -375,6 +414,8 @@ struct CoreShared {
     thumb_transfer_rejected: Cell<bool>,
     #[cfg(test)]
     thumb_ram_store_callbacks: Cell<u64>,
+    #[cfg(test)]
+    guarded_transfer_calls: Cell<u64>,
     thumb_fast_reads: RefCell<HashMap<u64, Vec<FastMmioRead>>>,
     /// Device regions a Thumb batch serves without leaving translated code.
     inline_devices: RefCell<Vec<InlineDevice>>,
@@ -387,7 +428,7 @@ struct CoreShared {
     batch_entries: Cell<u64>,
     thumb_cpacr: Cell<u32>,
     thumb_stepping: Cell<bool>,
-    /// An instruction observer runs before the entry it observes.
+    /// Instruction observers run before effects but count their entry while active.
     observing_entry: Cell<bool>,
     /// `watched_pcs` of the current observers, rebuilt after a hook change.
     watched: RefCell<Option<Option<std::sync::Arc<[u32]>>>>,
@@ -395,17 +436,24 @@ struct CoreShared {
     watched_installed: RefCell<Option<std::sync::Arc<[u32]>>>,
     rprofile: Option<rprofile::Profile>,
     exclusive: RefCell<Option<BoardExclusive>>,
+    /// SEVs the board lets this engine complete (`armv7a::SendEvents`).
+    send_events: RefCell<Option<Arc<armv7a::SendEvents>>>,
     observe_exclusive_stores: Cell<bool>,
     #[cfg(test)]
     inlined_exclusives: Cell<u64>,
+    #[cfg(test)]
+    native_attempts: Cell<u64>,
     mappings: RefCell<BTreeMap<u64, Mapping>>,
     code_tracker: CodeTracker,
     invalidations: RefCell<Invalidations>,
     seen_watch_revision: Cell<u64>,
     memory_flushes: Cell<u64>,
     selective_pages: Cell<u64>,
-    compiled_words: RefCell<HashMap<usize, CompiledAddresses>>,
-    compiled_descriptors: RefCell<HashMap<usize, BTreeSet<u32>>>,
+    compiled_words: RefCell<AddressMap<CompiledAddresses>>,
+    compiled_descriptors: RefCell<AddressMap<BTreeSet<u32>>>,
+    /// The guest page whose table descriptors translated code last
+    /// registered, with the inline-page generation and the descriptors.
+    registered_descriptors: Cell<Option<(u64, u32, TableDescriptors)>>,
     unreported_writes: Cell<bool>,
     thumb_code: RefCell<HashMap<u32, mprofile::CodePage>>,
     control_flushes: Cell<u64>,
@@ -413,6 +461,7 @@ struct CoreShared {
     batch_memory_control: Cell<Option<ffi::DynarmicMemoryControl>>,
     contexts: RefCell<Vec<TranslationContext>>,
     fault_hooks: RefCell<Vec<FaultHook>>,
+    exception_hooks: RefCell<Vec<(usize, Hook)>>,
     next_hook_id: Cell<usize>,
     observers: RefCell<Vec<(usize, Hook)>>,
     stopped: Cell<bool>,
@@ -455,7 +504,6 @@ struct CoreShared {
 struct TranslationContext {
     control: ffi::DynarmicMemoryControl,
     protection_regions: Option<rprofile::Regions>,
-    vfp_enabled: bool,
 }
 
 fn contains(range: HookRange, address: u64) -> bool {
@@ -542,10 +590,6 @@ impl CoreShared {
         };
         if self.observe_exclusive_stores.replace(observing) != observing {
             unsafe { ffi::dynarmic_observe_stores(self.inst.get(), observing) };
-            if !cfg!(target_arch = "aarch64") {
-                // Without a native store guard, revoke writable inline pages.
-                self.clear_inline_pages();
-            }
         }
         Ok(())
     }
@@ -652,7 +696,7 @@ impl CoreShared {
         }
     }
 
-    /// The addresses of every observer when all of them watch a few ARM
+    /// The addresses of every observer when all of them watch a few
     /// instruction entries: native blocks exit before those, and the step
     /// path observes them. None when an observer needs every instruction or
     /// memory access.
@@ -679,7 +723,11 @@ impl CoreShared {
             if end < begin || end - begin >= 4 * 64 || *end > u64::from(u32::MAX) {
                 return None;
             }
-            pcs.extend((*begin..=*end).step_by(4).map(|pc| pc as u32));
+            // List every halfword entry. Thumb entries sit between word
+            // addresses: the step path refuses Thumb today, but a wider range
+            // stays exact if it ever runs some. ARM entries are word aligned,
+            // so the extra halfwords never match one.
+            pcs.extend(((*begin + 1) & !1..=*end).step_by(2).map(|pc| pc as u32));
             if pcs.len() > MAX_WATCHED {
                 return None;
             }
@@ -690,36 +738,65 @@ impl CoreShared {
     }
 
     fn observe_instruction(&self, pc: u32, bytes: u32) {
-        let single = {
-            let hooks = self.observers.borrow();
-            match hooks.as_slice() {
-                [] => return,
-                [(_, hook)] => Some(*hook),
+        type Observer = (unsafe fn(u64, u32, *mut c_void), *mut c_void);
+        // A callback may install or remove hooks, so collect the observers of
+        // this entry before calling any. Every single step takes this path,
+        // next to a store hook while a reservation is live: keep the usual
+        // few on the stack.
+        let mut inline: [Option<Observer>; 4] = [None; 4];
+        let mut more = Vec::new();
+        for (index, observer) in self
+            .observers
+            .borrow()
+            .iter()
+            .filter_map(|&(_, hook)| match hook {
+                Hook::Instruction {
+                    callback,
+                    data,
+                    range,
+                } if contains(range, pc.into()) => Some((callback, data)),
                 _ => None,
+            })
+            .enumerate()
+        {
+            match inline.get_mut(index) {
+                Some(slot) => *slot = Some(observer),
+                None => more.push(observer),
             }
-        };
-        let invoke = |hook| {
-            if let Hook::Instruction {
-                callback,
-                data,
-                range,
-            } = hook
-                && contains(range, pc.into())
-            {
-                self.observing_entry.set(true);
-                unsafe { callback(pc.into(), bytes, data) };
-                self.observing_entry.set(false);
+        }
+        for (callback, data) in inline.into_iter().flatten().chain(more) {
+            self.observing_entry.set(true);
+            unsafe { callback(pc.into(), bytes, data) };
+            self.observing_entry.set(false);
+            if self.stopped.get() {
+                break;
             }
-        };
-        if let Some(hook) = single {
-            invoke(hook);
-        } else {
-            let hooks = self.observers.borrow().clone();
-            for (_, hook) in hooks {
-                invoke(hook);
-                if self.stopped.get() {
-                    break;
-                }
+        }
+    }
+
+    fn entered_progress(&self, completed: u64) -> u64 {
+        self.access_progress.get().unwrap_or_else(|| {
+            completed + u64::from(self.thumb_stepping.get() || self.observing_entry.get())
+        })
+    }
+
+    fn notify_exception(&self, exception: arm::Exception) {
+        // Callbacks may remove themselves or another hook.
+        let hooks = self.exception_hooks.borrow().clone();
+        for (id, hook) in hooks {
+            // A preceding callback may have removed this hook and freed its
+            // data. Drop the borrow before invoking any callback.
+            let registered = {
+                self.exception_hooks
+                    .borrow()
+                    .iter()
+                    .any(|(registered, _)| *registered == id)
+            };
+            if !registered {
+                continue;
+            }
+            if let Hook::Exception { callback, data } = hook {
+                unsafe { callback(exception, data) };
             }
         }
     }
@@ -751,7 +828,17 @@ impl CoreShared {
     }
 
     fn walk(&self, address: u32, bytes: usize, access: Access) -> Result<Result<u64, u32>, String> {
-        self.walk_descriptors(address, bytes, access, |_, _| {})
+        self.walk_with_user_access(address, bytes, access, false)
+    }
+
+    fn walk_with_user_access(
+        &self,
+        address: u32,
+        bytes: usize,
+        access: Access,
+        user_access: bool,
+    ) -> Result<Result<u64, u32>, String> {
+        self.walk_descriptors_with_user_access(address, bytes, access, user_access, |_, _| {})
     }
 
     fn walk_native_page(
@@ -782,6 +869,17 @@ impl CoreShared {
         address: u32,
         bytes: usize,
         access: Access,
+        descriptor: impl FnMut(*const [u8; 4], u32),
+    ) -> Result<Result<u64, u32>, String> {
+        self.walk_descriptors_with_user_access(address, bytes, access, false, descriptor)
+    }
+
+    fn walk_descriptors_with_user_access(
+        &self,
+        address: u32,
+        bytes: usize,
+        access: Access,
+        user_access: bool,
         mut descriptor: impl FnMut(*const [u8; 4], u32),
     ) -> Result<Result<u64, u32>, String> {
         let control = if self.batching.get() {
@@ -822,7 +920,7 @@ impl CoreShared {
             })
         };
         let mmu = armv7a::mmu::Mmu::read(cp15, cpsr)?;
-        mmu.translate(address, access, mmu.user, |physical| {
+        mmu.translate(address, access, mmu.user || user_access, |physical| {
             let Some((Mapping::Backing { ptr, .. }, offset)) = self.mapping(physical.into(), 4)
             else {
                 return Err(format!(
@@ -903,13 +1001,12 @@ impl CoreShared {
         unsafe { ffi::dynarmic_clear_cache(self.inst.get()) };
     }
 
-    fn flush_changed_code(&self, read_context: bool, fpexc: u32) {
+    fn flush_changed_code(&self, read_context: bool) {
         let mut recycle_contexts = false;
         if read_context {
             let mut control = self.read_memory_control();
             // A native batch ends before an instruction can change memory permissions.
             self.batch_memory_control.set(Some(control));
-            let vfp_enabled = fpexc != 0 && status::vfp_permitted(control.cpacr, control.cpsr);
             control.cpacr = 0;
             // Key the native translations by the inputs the short-descriptor
             // walker uses. Guest reads still see unmodified CP15 registers.
@@ -943,12 +1040,13 @@ impl CoreShared {
                     .as_ref()
                     .filter(|_| control.sctlr & 1 != 0)
                     .map(|profile| profile.mpu.borrow().region_registers()),
-                vfp_enabled,
             };
+            // VFP access is not part of the context: the guest's lazy VFP
+            // switches keep both the translated code and the inline pages.
             if self.mmu_context.replace(Some(context)) != Some(context) {
                 self.clear_inline_pages();
                 self.control_flushes.set(self.control_flushes.get() + 1);
-                let position = if cfg!(target_arch = "aarch64") {
+                let position = {
                     let mut contexts = self.contexts.borrow_mut();
                     let position =
                         contexts
@@ -964,13 +1062,8 @@ impl CoreShared {
                                 id
                             });
                     position as u32
-                } else {
-                    recycle_contexts = true;
-                    0
                 };
-                unsafe {
-                    ffi::dynarmic_set_translation_context(self.inst.get(), position, vfp_enabled)
-                };
+                unsafe { ffi::dynarmic_set_translation_context(self.inst.get(), position) };
             }
         }
         let mut words = BTreeSet::new();
@@ -1034,8 +1127,21 @@ impl CoreShared {
             && let Some((page, NativeAccess::Ram(pointer, _))) =
                 self.native_page(address, 4, Access::Fetch)
         {
-            for (descriptor, _) in page.descriptors.into_iter().flatten() {
-                self.watch_compiled_descriptor(descriptor, address);
+            // Each word of a page registers the same descriptors. A repeat is
+            // a no-op until the inline pages are dropped, which every drain of
+            // reported writes does; a pending report keeps the full path.
+            let registered = (
+                self.native_generation.get(),
+                address >> 12,
+                page.descriptors,
+            );
+            if self.registered_descriptors.get() != Some(registered)
+                || self.invalidations.borrow().pending()
+            {
+                for (descriptor, _) in page.descriptors.into_iter().flatten() {
+                    self.watch_compiled_descriptor(descriptor, address);
+                }
+                self.registered_descriptors.set(Some(registered));
             }
             self.watch_compiled_word(pointer, address);
             return Ok(Ok(u32::from_le_bytes(self.load_ram_word(pointer.cast()))));
@@ -1080,14 +1186,15 @@ impl CoreShared {
         unsafe { ffi::dynarmic_abort_access(self.inst.get()) };
     }
 
-    fn walk_for_guest(
+    fn walk_for_guest_with_user_access(
         &self,
         address: u32,
         bytes: usize,
         access: Access,
         protected: Fault,
+        user_access: bool,
     ) -> Option<u64> {
-        match self.walk(address, bytes, access) {
+        match self.walk_with_user_access(address, bytes, access, user_access) {
             Ok(Ok(physical)) => Some(physical),
             Ok(Err(status)) => {
                 self.abort.set(Some((address, status, access)));
@@ -1109,6 +1216,7 @@ impl CoreShared {
         access: Access,
         protected: Fault,
         output: Option<u64>,
+        user_access: bool,
     ) -> u64 {
         let pieces = [
             (address, split),
@@ -1117,8 +1225,13 @@ impl CoreShared {
         let mut addresses = [(std::ptr::null_mut(), 0); 2];
         let needed = if output.is_some() { 2 } else { 1 };
         for (index, &(virtual_address, count)) in pieces.iter().enumerate() {
-            let Some(physical) = self.walk_for_guest(virtual_address, count, access, protected)
-            else {
+            let Some(physical) = self.walk_for_guest_with_user_access(
+                virtual_address,
+                count,
+                access,
+                protected,
+                user_access,
+            ) else {
                 return 0;
             };
             let Some((Mapping::Backing { ptr, permissions, canonical_base, .. }, offset)) = self
@@ -1187,16 +1300,11 @@ impl CoreShared {
             if pointer.addr() & 1 != 0 || !watched(pointer.addr() & !4095) {
                 return true;
             }
-            if cfg!(target_arch = "aarch64") {
-                // A new code watch changes store handling only. Reuse the
-                // read translation while keeping stores on the checked path.
-                let entry = unsafe { self.direct_pages.get().add(page as usize) };
-                unsafe { entry.write(entry.read().map_addr(|bias| bias | 1)) };
-                true
-            } else {
-                self.clear_inline_page(page);
-                false
-            }
+            // A new code watch changes store handling only. Reuse the read
+            // translation while keeping stores on the checked path.
+            let entry = unsafe { self.direct_pages.get().add(page as usize) };
+            unsafe { entry.write(entry.read().map_addr(|bias| bias | 1)) };
+            true
         });
     }
 
@@ -1217,9 +1325,8 @@ impl CoreShared {
         // A watched backing can never gain inline write access. Preserve its
         // existing read entry when the checked store uses the same bytes.
         if access == Access::Write
-            && (!cfg!(target_arch = "aarch64")
-                || (!previous.is_null()
-                    && previous.map_addr(|p| p & !1).wrapping_add(within) == pointer))
+            && !previous.is_null()
+            && previous.map_addr(|p| p & !1).wrapping_add(within) == pointer
             && self.code_tracker.watched(pointer)
         {
             return;
@@ -1249,12 +1356,6 @@ impl CoreShared {
                         matches!(prepared, NativeAccess::Ram(_, _))
                             && page.physical_page == checked.physical_page
                     }));
-        let watched = self.code_tracker.watched(pointer);
-        if !cfg!(target_arch = "aarch64")
-            && (!write_allowed || watched || self.observe_exclusive_stores.get())
-        {
-            return;
-        }
         let base = if self.thumb_only {
             backing_page
         } else {
@@ -1535,7 +1636,7 @@ impl CoreShared {
     }
 
     fn access(&self, address: u32, size: usize, output: Option<u64>) -> u64 {
-        self.access_at(address, size, output, None)
+        self.access_at(address, size, output, None, false)
     }
 
     /// Entries of a native run at an access `elapsed` instructions in. The
@@ -1674,7 +1775,7 @@ impl CoreShared {
                 window,
                 additional_reads: 0,
             }));
-            if cfg!(all(target_arch = "aarch64", target_endian = "little"))
+            if cfg!(target_endian = "little")
                 && let Some(cache) = self.direct_read_cache(
                     address,
                     anchor,
@@ -1733,7 +1834,7 @@ impl CoreShared {
         self.access_progress
             .set(Some(self.batch_access_progress()?));
         self.batching.set(false);
-        let value = self.access_at(address, size, output, None);
+        let value = self.access_at(address, size, output, None, false);
         self.batching.set(true);
         self.access_progress.set(None);
         if self.limit_lowered.replace(false)
@@ -1753,6 +1854,7 @@ impl CoreShared {
         size: usize,
         output: Option<u64>,
         elapsed: Option<u64>,
+        user_access: bool,
     ) -> u64 {
         if self.thumb_only && self.batching.get() {
             if let Some(value) = output
@@ -1947,9 +2049,19 @@ impl CoreShared {
         };
         let room = 4096 - (address as usize & 4095);
         if size > room {
-            return self.cross_page_ram(address, size, room, access, protected, output);
+            return self.cross_page_ram(
+                address,
+                size,
+                room,
+                access,
+                protected,
+                output,
+                user_access,
+            );
         }
-        let Some(physical) = self.walk_for_guest(address, size, access, protected) else {
+        let Some(physical) =
+            self.walk_for_guest_with_user_access(address, size, access, protected, user_access)
+        else {
             return 0;
         };
         let mut mapped = self.mapping(physical, size);
@@ -2031,6 +2143,11 @@ impl CoreShared {
                 // A device operation can create a new deadline inside this slice.
                 self.device_accessed.set(true);
                 if let Some(value) = value {
+                    // A device store clears no RAM reservation, but it is a
+                    // write like any other for CPU-only snapshot restores.
+                    if self.parallel_domain.borrow().is_none() {
+                        self.note_guest_store(physical, size);
+                    }
                     unsafe { (callbacks.write)(offset as u64, size as u32, value, callbacks.data) };
                     0
                 } else {
@@ -2054,6 +2171,8 @@ pub struct Core {
     tightened: Cell<bool>,
     scheduler_hook: Cell<Option<HookId>>,
     board_owns_instructions: Cell<bool>,
+    /// The board's CBAR, answered here (`Cpu::set_armv7a_configuration_base`).
+    configuration_base: Cell<Option<u32>>,
     irq: Cell<bool>,
     exception_entries: Cell<armv7a::Entries>,
     loops: loops::Loops,
@@ -2064,6 +2183,16 @@ pub struct Core {
 }
 
 impl Core {
+    fn count_abort_entry(&self, access: Access) {
+        let mut entries = self.exception_entries.get();
+        if access == Access::Fetch {
+            entries.prefetch_abort += 1;
+        } else {
+            entries.data_abort += 1;
+        }
+        self.exception_entries.set(entries);
+    }
+
     pub fn new(model: Model) -> Result<Self, String> {
         Self::new_with_code_tracker(model, CodeTracker::default())
     }
@@ -2120,6 +2249,8 @@ impl Core {
             thumb_transfer_rejected: Cell::new(false),
             #[cfg(test)]
             thumb_ram_store_callbacks: Cell::new(0),
+            #[cfg(test)]
+            guarded_transfer_calls: Cell::new(0),
             thumb_fast_reads: RefCell::default(),
             inline_devices: RefCell::default(),
             parallel_ram: Cell::new(false),
@@ -2136,17 +2267,21 @@ impl Core {
             watched_installed: RefCell::new(None),
             rprofile: profile.map(rprofile::Profile::new).transpose()?,
             exclusive: RefCell::new(None),
+            send_events: RefCell::new(None),
             observe_exclusive_stores: Cell::new(false),
             #[cfg(test)]
             inlined_exclusives: Cell::new(0),
+            #[cfg(test)]
+            native_attempts: Cell::new(0),
             mappings: RefCell::new(BTreeMap::new()),
             invalidations: RefCell::new(code_tracker.subscribe()),
             code_tracker,
             seen_watch_revision: Cell::new(0),
             memory_flushes: Cell::new(0),
             selective_pages: Cell::new(0),
-            compiled_words: RefCell::new(HashMap::new()),
-            compiled_descriptors: RefCell::new(HashMap::new()),
+            compiled_words: RefCell::new(AddressMap::default()),
+            compiled_descriptors: RefCell::new(AddressMap::default()),
+            registered_descriptors: Cell::new(None),
             unreported_writes: Cell::new(false),
             thumb_code: RefCell::new(HashMap::new()),
             control_flushes: Cell::new(0),
@@ -2154,6 +2289,7 @@ impl Core {
             batch_memory_control: Cell::new(None),
             contexts: Default::default(),
             fault_hooks: RefCell::new(Vec::new()),
+            exception_hooks: RefCell::new(Vec::new()),
             next_hook_id: Cell::new(0),
             observers: RefCell::new(Vec::new()),
             stopped: Cell::new(false),
@@ -2191,7 +2327,7 @@ impl Core {
         let mprofile = Box::new(Cell::default());
         let cb = ffi::DynarmicCallbacks {
             user_data,
-            inline_read32: if cfg!(all(target_arch = "aarch64", target_endian = "little")) {
+            inline_read32: if cfg!(target_endian = "little") {
                 shared.direct_read.get()
             } else {
                 std::ptr::null_mut()
@@ -2224,6 +2360,16 @@ impl Core {
         // asynchronous aborts (CPSR.A), as Unicorn's Cortex-A7 does.
         let abort_mask = if model == Model::CortexA7 { 0x100 } else { 0 };
         unsafe { ffi::dynarmic_set_cpsr(inst, 0xd3 | abort_mask | (u32::from(thumb_only) << 5)) };
+        if model == Model::CortexA7 {
+            // Cortex-A7 MPCore TRM DDI0464F Table 4-3: ACTLR and CPACR
+            // reset to zero when the FPU and Advanced SIMD are implemented.
+            // Set both explicitly because Dynarmic's construction defaults
+            // otherwise enable SMP and CP10/CP11 access.
+            unsafe {
+                ffi::dynarmic_set_cp15(inst, 0, 1, 0, 1, 0); // ACTLR.
+                ffi::dynarmic_set_cp15(inst, 0, 1, 0, 2, 0); // CPACR.
+            }
+        }
         if profile.is_some_and(|config| config.high_vectors) {
             unsafe { ffi::dynarmic_set_cp15(inst, 0, 1, 0, 0, 1 << 13) };
         }
@@ -2241,6 +2387,7 @@ impl Core {
             tightened: Cell::new(false),
             scheduler_hook: Cell::new(None),
             board_owns_instructions: Cell::new(false),
+            configuration_base: Cell::new(None),
             irq: Cell::new(false),
             exception_entries: Cell::new(armv7a::Entries::default()),
             loops: loops::Loops::default(),
@@ -2358,6 +2505,12 @@ impl Core {
         self.invalidate_code(Some((address, end)))
     }
 
+    fn reports_owned_exclusive_writes(&self) -> bool {
+        self.model == Model::CortexA7
+            && self.board_owns_instructions.get()
+            && self.shared.exclusive.borrow().is_some()
+    }
+
     pub fn set_cache_ids(&self, ids: [u32; 3]) {
         unsafe {
             ffi::dynarmic_set_cache_ids(self.inst, ids[0], ids[1], ids[2]);
@@ -2421,8 +2574,131 @@ impl Core {
         true
     }
 
+    /// Execute the A32 post-indexed user-access transfers Dynarmic leaves
+    /// undefined. The memory callback receives an explicit user permission
+    /// context; the current CPSR and its banked registers remain untouched.
+    fn execute_unprivileged_transfer(
+        &self,
+        pc: u32,
+        cpsr: u32,
+        word: u32,
+    ) -> Result<Option<bool>, ExecutionError> {
+        if self.model != Model::CortexA7 || !unprivileged_transfer_word(word) {
+            return Ok(None);
+        }
+        if !arm::condition_passes(word >> 28, cpsr) {
+            unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
+            self.last_progress.set(self.last_progress.get() + 1);
+            return Ok(Some(false));
+        }
+        let transfer = match armv7a::abort::transfer(self, pc, word) {
+            Ok(transfer) if transfer.user => transfer,
+            Ok(_) | Err(_) => return Ok(None),
+        };
+        let rn = ((word >> 16) & 15) as usize;
+        let rd = ((word >> 12) & 15) as usize;
+        let Some((writeback_register, updated_base)) = transfer.writeback else {
+            return Ok(None);
+        };
+        if rn == 15
+            || rd == 15
+            || rn != writeback_register
+            || transfer.bytes == 0
+            || transfer.bytes > 8
+            || transfer.bytes == 8
+            || (transfer.access == Access::Read && rn == rd)
+        {
+            return Ok(None);
+        }
+
+        let control = self.shared.read_memory_control();
+        if control.sctlr & 2 != 0 && transfer.address & (transfer.alignment.saturating_sub(1)) != 0
+        {
+            self.enter_data_abort(transfer.address, 1, transfer.access)?;
+            self.last_progress.set(self.last_progress.get() + 1);
+            return Ok(Some(true));
+        }
+
+        // Do not use a cached privileged native-page translation here. Check
+        // each page with the transfer's user permission before any memory or
+        // register write, then use the same explicit context for the access.
+        let mut checked = 0;
+        while checked < transfer.bytes {
+            let address = transfer.address.wrapping_add(checked);
+            match self
+                .shared
+                .walk_with_user_access(address, 1, transfer.access, true)?
+            {
+                Ok(_) => {}
+                Err(status) => {
+                    self.enter_data_abort(address, status, transfer.access)?;
+                    self.last_progress.set(self.last_progress.get() + 1);
+                    return Ok(Some(true));
+                }
+            }
+            checked += (4096 - (address & 4095)).min(transfer.bytes - checked);
+        }
+
+        let output = if transfer.access == Access::Write {
+            Some(u64::from(unsafe {
+                ffi::dynarmic_get_reg(self.inst, rd as u32)
+            }))
+        } else {
+            None
+        };
+        let value = self.shared.access_at(
+            transfer.address,
+            transfer.bytes as usize,
+            output,
+            None,
+            true,
+        );
+        if let Some((address, status, access)) = self.shared.abort.take() {
+            self.enter_data_abort(address, status, access)?;
+            self.last_progress.set(self.last_progress.get() + 1);
+            return Ok(Some(true));
+        }
+        if let Some(error) = self.shared.fault.borrow_mut().take() {
+            return Err(error);
+        }
+
+        if transfer.access == Access::Read {
+            let extra = word & 0x0e00_0090 == 0x0000_0090 && word & 0x60 != 0;
+            let load_kind = if extra { (word >> 5) & 3 } else { 0 };
+            let loaded = match (transfer.bytes, load_kind) {
+                (1, 2) => (value as u8 as i8 as i32) as u32,
+                (2, 3) => (value as u16 as i16 as i32) as u32,
+                (1, _) => value as u8 as u32,
+                (2, _) => value as u16 as u32,
+                _ => value as u32,
+            };
+            unsafe { ffi::dynarmic_set_reg(self.inst, rd as u32, loaded) };
+        }
+        unsafe { ffi::dynarmic_set_reg(self.inst, writeback_register as u32, updated_base) };
+        unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
+        self.last_progress.set(self.last_progress.get() + 1);
+        Ok(Some(false))
+    }
+
+    fn enter_data_abort(
+        &self,
+        address: u32,
+        status: u32,
+        access: Access,
+    ) -> Result<(), ExecutionError> {
+        armv7a::abort::enter_reported(self, address, status, access)?;
+        self.shared.clear_reservation()?;
+        self.count_abort_entry(access);
+        self.shared.notify_exception(arm::Exception::DataAbort);
+        Ok(())
+    }
+
     unsafe extern "C" fn guard_transfer(user_data: *mut c_void, word: u32, base: u32) {
         let shared = unsafe { &*user_data.cast::<CoreShared>() };
+        #[cfg(test)]
+        shared
+            .guarded_transfer_calls
+            .set(shared.guarded_transfer_calls.get() + 1);
         let (first, len) = shared.guarded_span(word, base);
         let last = first.wrapping_add(len - 1);
         if first >> 12 != last >> 12 {
@@ -2470,7 +2746,7 @@ impl Core {
         if let Some(value) = shared.repeat_projected_read(address, elapsed) {
             return value;
         }
-        shared.access_at(address, 4, None, Some(elapsed)) as u32
+        shared.access_at(address, 4, None, Some(elapsed), false) as u32
     }
 
     unsafe extern "C" fn write(user_data: *mut c_void, address: u32, size: u32, value: u64) {
@@ -2583,6 +2859,22 @@ impl Cpu for Core {
             .replace(Some(BoardExclusive { monitors, owner }));
     }
 
+    fn set_armv7a_configuration_base(&self, base: u32) -> bool {
+        if self.model == Model::CortexM4 || self.shared.rprofile.is_some() {
+            return false;
+        }
+        self.configuration_base.set(Some(base));
+        true
+    }
+
+    fn set_armv7a_send_events(&self, events: Arc<armv7a::SendEvents>) -> bool {
+        if self.model == Model::CortexM4 || self.shared.rprofile.is_some() {
+            return false;
+        }
+        self.shared.send_events.replace(Some(events));
+        true
+    }
+
     fn gate_store_hooks(&self, domain: Option<exclusive::Shared>) -> Result<bool, String> {
         if self.model != Model::CortexM4 {
             return Ok(false);
@@ -2620,7 +2912,11 @@ impl Cpu for Core {
     }
 
     fn reports_exclusive_writes(&self) -> bool {
-        self.shared.parallel_ram.get()
+        // An A7 whose exclusives the board owns reports each of its stores
+        // to the domain itself while any reservation is live, in native
+        // blocks and single steps alike (`note_guest_store`), so its stores
+        // need no board observer and its runs keep native batches.
+        self.shared.parallel_ram.get() || self.reports_owned_exclusive_writes()
     }
 
     fn exclusive_address(&self, mapped: u64, bytes: usize, access: Access) -> Result<u64, String> {
@@ -2672,7 +2968,7 @@ impl Cpu for Core {
     }
 
     fn supports_projected_device_reads(&self) -> bool {
-        self.model == Model::CortexA7 && cfg!(target_arch = "aarch64")
+        self.model == Model::CortexA7
     }
 
     fn set_device_read_anchor(&self, anchor: Option<DeviceReadAnchor>) {
@@ -3211,17 +3507,23 @@ impl Cpu for Core {
         let mut check_irq = true;
         let mut check_context = true;
         let mut replay = false;
+        // The rest of the run is shorter than the native block at the PC.
+        let mut tail = false;
         let status = loop {
             if remaining() == 0 {
                 break ffi::DynarmicExitReason::Timeout;
             }
             self.shared
-                .flush_changed_code(std::mem::take(&mut check_context), self.fpexc.get());
+                .flush_changed_code(std::mem::take(&mut check_context));
             if std::mem::take(&mut check_irq) && self.irq.get() && armv7a::enter_irq(self)? {
                 self.shared.clear_reservation()?;
                 let mut entries = self.exception_entries.get();
                 entries.irq += 1;
                 self.exception_entries.set(entries);
+                self.shared.notify_exception(arm::Exception::Irq);
+                if self.shared.stopped.get() {
+                    return Ok(Exit::Stopped);
+                }
                 if allow_batch
                     && self.last_progress.get() == 0
                     && !self.shared.device_accessed.get()
@@ -3235,12 +3537,16 @@ impl Cpu for Core {
                 }
                 return Ok(Exit::Stopped);
             }
-            let must_step = std::mem::take(&mut replay);
+            let must_step = std::mem::take(&mut replay) || tail;
             if !must_step && allow_batch && !self.shared.device_accessed.get() && remaining() >= 2 {
                 let mut executed = 0;
                 self.shared.native_base.set(self.last_progress.get());
                 self.shared.native_budget.set(remaining());
                 self.shared.batching.set(true);
+                #[cfg(test)]
+                self.shared
+                    .native_attempts
+                    .set(self.shared.native_attempts.get() + 1);
                 let native_exit =
                     unsafe { ffi::dynarmic_run(self.inst, remaining(), &mut executed) };
                 self.shared.batching.set(false);
@@ -3283,6 +3589,9 @@ impl Cpu for Core {
                     break native_exit;
                 } else if remaining() != 0 {
                     // No whole native block fits the remaining exact budget.
+                    // Step the few instructions left, as a retry from each
+                    // of them would first compile a block starting there.
+                    tail = remaining() <= NATIVE_TAIL_STEPS;
                     replay = true;
                 }
                 continue;
@@ -3311,6 +3620,8 @@ impl Cpu for Core {
                 Err(status) => {
                     armv7a::abort::enter_reported(self, pc, status, Access::Fetch)?;
                     self.shared.clear_reservation()?;
+                    self.count_abort_entry(Access::Fetch);
+                    self.shared.notify_exception(arm::Exception::PrefetchAbort);
                     return Ok(Exit::Stopped);
                 }
             };
@@ -3318,6 +3629,13 @@ impl Cpu for Core {
             self.shared.observe_instruction(pc, 4);
             if self.shared.stopped.get() || remaining() == 0 {
                 break ffi::DynarmicExitReason::Stopped;
+            }
+            if let Some(aborted) = self.execute_unprivileged_transfer(pc, cpsr, word)? {
+                if aborted {
+                    return Ok(Exit::Stopped);
+                }
+                check_irq = true;
+                continue;
             }
             if stable
                 && word & 0x0f80_0000 == 0x0a80_0000
@@ -3332,8 +3650,36 @@ impl Cpu for Core {
                 && let Some(context) = self.shared.exclusive.borrow().clone()
             {
                 if word >> 28 == 15 || arm::condition_passes(word >> 28, cpsr) {
-                    armv7a::execute_exclusive(self, word, cpsr, context.owner, &context.monitors)?;
-                    self.shared.refresh_exclusive_stores()?;
+                    match armv7a::execute_exclusive(
+                        self,
+                        word,
+                        cpsr,
+                        context.owner,
+                        &context.monitors,
+                    )? {
+                        armv7a::ExclusiveExecution::Completed => {
+                            self.shared.refresh_exclusive_stores()?;
+                        }
+                        armv7a::ExclusiveExecution::DataAbort(fault) => {
+                            armv7a::abort::enter_reported(
+                                self,
+                                fault.address,
+                                fault.status,
+                                fault.access,
+                            )
+                            .map_err(|error| {
+                                format!(
+                                    "ARMv7 abort at {pc:#010x}, {:?} {:#010x}, FSR {:#04x}: {error}",
+                                    fault.access, fault.address, fault.status
+                                )
+                            })?;
+                            self.shared.clear_reservation()?;
+                            self.count_abort_entry(fault.access);
+                            self.shared.notify_exception(arm::Exception::DataAbort);
+                            self.last_progress.set(self.last_progress.get() + 1);
+                            return Ok(Exit::Stopped);
+                        }
+                    }
                 }
                 unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
                 self.last_progress.set(self.last_progress.get() + 1);
@@ -3348,6 +3694,37 @@ impl Cpu for Core {
                 && ((armv7a::framework_instruction(word) && !armv7a::mpidr_read(word))
                     || armv7a::exclusive_instruction(word))
             {
+                // A CBAR read the board wired retires here with its answer.
+                if let Some(base) = self.configuration_base.get()
+                    && armv7a::cbar_read(word)
+                    && word >> 28 != 15
+                    && arm::condition_passes(word >> 28, cpsr)
+                {
+                    unsafe { ffi::dynarmic_set_reg(self.inst, (word >> 12) & 15, base) };
+                    unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
+                    self.last_progress.set(self.last_progress.get() + 1);
+                    // As a new run would: interrupts and context first.
+                    check_irq = true;
+                    check_context = true;
+                    continue;
+                }
+                // An SEV nothing waits for only latches event registers,
+                // which the board does when the run returns.
+                if word == armv7a::SEV
+                    && self
+                        .shared
+                        .send_events
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|events| events.complete())
+                {
+                    unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
+                    self.last_progress.set(self.last_progress.get() + 1);
+                    // As a new run would: interrupts and context first.
+                    check_irq = true;
+                    check_context = true;
+                    continue;
+                }
                 return Ok(Exit::BeforeInstruction(word));
             }
             if let Some(next) = self
@@ -3370,6 +3747,8 @@ impl Cpu for Core {
                     entries.undefined += 1;
                     self.exception_entries.set(entries);
                     self.last_progress.set(self.last_progress.get() + 1);
+                    self.shared
+                        .notify_exception(arm::Exception::UndefinedInstruction);
                     return Ok(Exit::Stopped);
                 }
                 // The refused instruction was entered, as Unicorn counts it
@@ -3411,9 +3790,20 @@ impl Cpu for Core {
                 armv7a::abort::enter_reported(self, address, status, access)
                     .map_err(|error| format!("ARMv7 abort at {pc:#010x}, {access:?} {address:#010x}, FSR {status:#04x}: {error}"))?;
                 self.shared.clear_reservation()?;
+                self.count_abort_entry(access);
+                self.shared.notify_exception(if access == Access::Fetch {
+                    arm::Exception::PrefetchAbort
+                } else {
+                    arm::Exception::DataAbort
+                });
                 return Ok(Exit::Stopped);
             }
             if let Some(error) = self.shared.fault.take() {
+                // The memory callback runs after Dynarmic has entered this
+                // instruction. Preserve its tick even though the access
+                // aborts the step and returns an error.
+                self.last_progress
+                    .set(self.last_progress.get() + executed.max(1));
                 return Err(error);
             }
             self.last_progress.set(self.last_progress.get() + executed);
@@ -3466,7 +3856,7 @@ impl Cpu for Core {
         use fujimod_emulator_cpu::loops::LoopMode;
         let previous = self.loops.mode.replace(mode);
         let enabled = mode == LoopMode::Accelerate;
-        if cfg!(target_arch = "aarch64") && (previous == LoopMode::Accelerate) != enabled {
+        if (previous == LoopMode::Accelerate) != enabled {
             unsafe { ffi::dynarmic_set_native_loop_acceleration(self.inst, enabled) };
         }
         Ok(())
@@ -3486,12 +3876,7 @@ impl Cpu for Core {
     }
 
     fn instruction_progress(&self) -> Option<u64> {
-        Some(
-            self.shared
-                .access_progress
-                .get()
-                .unwrap_or(self.last_progress.get() + u64::from(self.shared.thumb_stepping.get())),
-        )
+        Some(self.shared.entered_progress(self.last_progress.get()))
     }
 
     fn stop_before_instruction(&self) -> Result<(), String> {
@@ -3596,7 +3981,12 @@ impl Cpu for Core {
     unsafe fn install_hook(&self, hook: Hook) -> Result<HookId, String> {
         let key = self.shared.next_hook_id.get() + 1;
         self.shared.next_hook_id.set(key);
-        if let Hook::Fault { callback, data } = hook {
+        if matches!(hook, Hook::Exception { .. }) && self.model == Model::CortexM4 {
+            return Err("Dynarmic Cortex-M4 does not support architectural exception hooks".into());
+        }
+        if matches!(hook, Hook::Exception { .. }) {
+            self.shared.exception_hooks.borrow_mut().push((key, hook));
+        } else if let Hook::Fault { callback, data } = hook {
             self.shared.fault_hooks.borrow_mut().push(FaultHook {
                 id: key,
                 callback,
@@ -3618,6 +4008,10 @@ impl Cpu for Core {
         if hook.owner == self.identity {
             self.shared
                 .observers
+                .borrow_mut()
+                .retain(|(id, _)| *id != hook.key);
+            self.shared
+                .exception_hooks
                 .borrow_mut()
                 .retain(|(id, _)| *id != hook.key);
             self.shared.watched.replace(None);
@@ -4129,6 +4523,67 @@ mod tests {
     }
 
     #[test]
+    fn mprofile_store_guard_keeps_cached_pages_on_the_hook_path() {
+        unsafe fn count_store(_: Access, _: u64, _: i32, _: i64, data: *mut c_void) {
+            let count = unsafe { &*data.cast::<Cell<u64>>() };
+            count.set(count.get() + 1);
+        }
+        let cpu = Core::new(Model::CortexM4).unwrap();
+        cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+        let data = Backing::aligned_zeros(0x1000, 0x1000).unwrap();
+        unsafe {
+            cpu.map_physical(
+                0x3000,
+                0xa000,
+                0x1000,
+                3,
+                NonNull::new(data.as_ptr()).unwrap(),
+            )
+            .unwrap();
+        }
+        // str r1, [r0]; b 0x1000
+        cpu.write_memory(0x1000, &[0x01, 0x60, 0xfd, 0xe7]).unwrap();
+        let stores = Cell::new(0u64);
+        unsafe {
+            cpu.install_hook(Hook::Memory {
+                callback: count_store,
+                data: (&stores as *const Cell<u64>).cast_mut().cast(),
+                read: false,
+                write: true,
+                range: HookRange::All,
+            })
+            .unwrap();
+        }
+        let domain = exclusive::Shared::default();
+        let peer = domain.lock().unwrap().register(64).unwrap();
+        assert!(cpu.gate_store_hooks(Some(domain.clone())).unwrap());
+        // A peer's live reservation raises the guard. Stores through a cached
+        // writable page must still reach the hook.
+        domain.lock().unwrap().load(peer, 0xa800, 4);
+        cpu.set_reg(0, 0x3000);
+        for value in 1..4u32 {
+            cpu.set_reg(1, value);
+            cpu.shared
+                .install_inline_page(0x3000, data.as_ptr(), Access::Write);
+            let before = stores.get();
+            cpu.run_mprofile_batch(
+                Run {
+                    begin: 0x1001,
+                    until: None,
+                    watchdog_us: 0,
+                    instructions: Some(8),
+                },
+                &mut |_| Ok(MProfileAction::Execute),
+            )
+            .unwrap();
+            assert!(stores.get() > before);
+            let mut stored = [0; 4];
+            cpu.read_memory(0x3000, &mut stored).unwrap();
+            assert_eq!(u32::from_le_bytes(stored), value);
+        }
+    }
+
+    #[test]
     #[cfg(target_arch = "aarch64")]
     fn mprofile_inline_shared_stores_respect_new_physical_watches() {
         let cpu = Core::new(Model::CortexM4).unwrap();
@@ -4390,6 +4845,46 @@ mod tests {
     }
 
     #[test]
+    fn transfers_inside_a_cached_page_skip_the_span_guard() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 0x3000, 7).unwrap();
+        let code: [u32; 2] = [
+            0xe888_001c, // stmia r8, {r2, r3, r4}
+            0xe289_9001, // add r9, r9, #1
+        ];
+        cpu.write_memory(0x1000, &code.map(u32::to_le_bytes).concat())
+            .unwrap();
+        // The first store ends on the page boundary and caches its page. The
+        // repeat stays inside it; the last one crosses into the next page.
+        for (round, (base, calls)) in [(0x2ff4u32, 1), (0x2ff4, 1), (0x2ff8, 2), (0x2ff4, 3)]
+            .into_iter()
+            .enumerate()
+        {
+            let values = [0x11u32, 0x22, 0x33].map(|v| v + round as u32);
+            for (register, value) in (2..5).zip(values) {
+                cpu.write_register(arm::CORE[register], &value.to_le_bytes())
+                    .unwrap();
+            }
+            cpu.write_register(arm::CORE[8], &base.to_le_bytes())
+                .unwrap();
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(code.len()),
+            })
+            .unwrap();
+            assert_eq!(cpu.instruction_progress(), Some(code.len() as u64));
+            let mut stored = [0; 12];
+            cpu.read_memory(u64::from(base), &mut stored).unwrap();
+            assert_eq!(stored.as_slice(), values.map(u32::to_le_bytes).concat());
+            assert_eq!(cpu.shared.guarded_transfer_calls.get(), calls);
+            assert_eq!(cpu.shared.inline_page(0x2000).is_null(), round == 2);
+        }
+    }
+
+    #[test]
     fn batched_word_transfers_use_the_current_checked_page() {
         let cpu = Core::new(Model::CortexA7).unwrap();
         cpu.map_zeroed(0x1000, 0x4000, 7).unwrap();
@@ -4502,6 +4997,7 @@ mod tests {
         cpu.coprocessor(cp(2), Some(0x4000)).unwrap();
         cpu.coprocessor(cp(3), Some(1)).unwrap();
         cpu.coprocessor(cp(1), Some(0x0080_0001)).unwrap();
+        let entries_before = cpu.exception_entries().unwrap();
         assert!(matches!(
             cpu.run(Run {
                 begin: 0x1000,
@@ -4516,6 +5012,55 @@ mod tests {
         assert_eq!(cpu.spsr().unwrap(), 0x1d3);
         assert_eq!(cpu.coprocessor(cp(5), None).unwrap(), 5);
         assert_eq!(cpu.coprocessor(cp(6), None).unwrap(), 0x0200_0000);
+        let entries_after = cpu.exception_entries().unwrap();
+        assert_eq!(entries_after.data_abort, entries_before.data_abort + 1);
+        assert_eq!(entries_after.prefetch_abort, entries_before.prefetch_abort);
+        assert_eq!(cpu.exception_entries().unwrap(), entries_after);
+    }
+
+    #[test]
+    fn an_instruction_fetch_translation_fault_counts_once() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0, 0x8000, 7).unwrap();
+        // Leave the first-level section descriptor for 0x0200_0000 absent.
+        cpu.write_memory(0x4000, &(0x0000_0c02u32).to_le_bytes())
+            .unwrap();
+        let cp = |crn, opc2| arm::Coprocessor {
+            cp: 15,
+            crn,
+            crm: 0,
+            opc1: 0,
+            opc2,
+            secure: 0,
+            wide: false,
+        };
+        cpu.coprocessor(cp(2, 0), Some(0x4000)).unwrap();
+        cpu.coprocessor(cp(3, 0), Some(1)).unwrap();
+        cpu.coprocessor(cp(1, 0), Some(0x0080_0001)).unwrap();
+        let entries_before = cpu.exception_entries().unwrap();
+
+        assert!(matches!(
+            cpu.run(Run {
+                begin: 0x0200_0000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(1),
+            })
+            .unwrap(),
+            Exit::Stopped
+        ));
+
+        assert_eq!(unsafe { ffi::dynarmic_get_reg(cpu.inst, 15) }, 0x0c);
+        assert_eq!(cpu.spsr().unwrap(), 0x1d3);
+        assert_eq!(cpu.coprocessor(cp(5, 1), None).unwrap(), 5);
+        assert_eq!(cpu.coprocessor(cp(6, 2), None).unwrap(), 0x0200_0000);
+        let entries_after = cpu.exception_entries().unwrap();
+        assert_eq!(
+            entries_after.prefetch_abort,
+            entries_before.prefetch_abort + 1
+        );
+        assert_eq!(entries_after.data_abort, entries_before.data_abort);
+        assert_eq!(cpu.exception_entries().unwrap(), entries_after);
     }
 
     #[test]
@@ -4579,12 +5124,10 @@ mod tests {
         reader.shared.watch_code_backing(first);
         writer.shared.before_run(true);
         assert_eq!(writer.shared.inline_page(0x4000), second);
-        let watched = writer.shared.inline_page(0x3000);
-        if cfg!(target_arch = "aarch64") {
-            assert_eq!(watched, first.map_addr(|addr| addr | 1));
-        } else {
-            assert!(watched.is_null());
-        }
+        assert_eq!(
+            writer.shared.inline_page(0x3000),
+            first.map_addr(|addr| addr | 1)
+        );
     }
 
     #[test]
@@ -4710,7 +5253,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
     fn repeated_projected_read_observes_a_descriptor_written_in_the_same_run() {
         struct Port {
             value: u64,
@@ -4830,6 +5372,58 @@ mod tests {
         for port in [left, right] {
             assert_eq!((port.reads.get(), port.repeats.get()), (1, 1));
         }
+    }
+
+    #[test]
+    fn discarded_device_loads_still_perform_each_access() {
+        unsafe fn read(_: u64, size: u32, data: *mut c_void) -> u64 {
+            let reads = unsafe { &*data.cast::<RefCell<Vec<u32>>>() };
+            reads.borrow_mut().push(size);
+            0x12
+        }
+        unsafe fn write(_: u64, _: u32, _: u64, _: *mut c_void) {
+            panic!("the program only reads the device");
+        }
+        let reads = RefCell::new(Vec::<u32>::new());
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+        unsafe {
+            cpu.map_mmio(
+                0x8000000,
+                4096,
+                Mmio {
+                    read,
+                    write,
+                    data: (&reads as *const RefCell<Vec<u32>>).cast_mut().cast(),
+                },
+            )
+            .unwrap();
+        }
+        let code = [
+            0xe5d1_0000u32, // ldrb r0, [r1]
+            0xe3a0_0000,    // discard the result, but keep the device read
+            0xe1d1_00b0,    // ldrh r0, [r1]
+            0xe3a0_0000,
+            0xe591_0000, // ldr r0, [r1]
+            0xe3a0_0000,
+            0xeaff_fffe,
+        ];
+        for (index, word) in code.into_iter().enumerate() {
+            cpu.write_memory(0x1000 + index as u64 * 4, &word.to_le_bytes())
+                .unwrap();
+        }
+        cpu.write_register(arm::CORE[1], &0x8000000u32.to_le_bytes())
+            .unwrap();
+        cpu.set_loop_window(true).unwrap();
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(6),
+        })
+        .unwrap();
+        assert_eq!(*reads.borrow(), [1, 2, 4]);
+        assert_eq!(cpu.instruction_progress(), Some(6));
     }
 
     #[test]
@@ -4968,8 +5562,109 @@ mod tests {
         assert_eq!(monitors.lock().unwrap().reservation(owner), None);
     }
 
+    fn owned_exclusive_core(
+        instructions: &[u32],
+    ) -> (Core, exclusive::Shared, exclusive::Owner, exclusive::Owner) {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0, 0x8000, 7).unwrap();
+        for (index, instruction) in instructions.iter().enumerate() {
+            cpu.write_memory(0x1000 + 4 * index as u64, &instruction.to_le_bytes())
+                .unwrap();
+        }
+        let monitors = exclusive::Shared::default();
+        let (owner, peer) = {
+            let mut monitors = monitors.lock().unwrap();
+            (
+                monitors.register(64).unwrap(),
+                monitors.register(64).unwrap(),
+            )
+        };
+        assert!(!cpu.reports_exclusive_writes());
+        cpu.set_armv7a_owner_exclusives(true).unwrap();
+        cpu.set_armv7a_exclusive_context(monitors.clone(), owner);
+        assert!(cpu.reports_exclusive_writes());
+        (cpu, monitors, owner, peer)
+    }
+
     #[test]
-    #[cfg(target_arch = "aarch64")]
+    fn native_batches_clear_a_reservation_live_before_the_run() {
+        let (cpu, monitors, _, peer) = owned_exclusive_core(&[
+            0xe280_0001, // add r0, r0, #1
+            0xe280_0001, // add r0, r0, #1
+            0xe583_0000, // str r0, [r3] inside the peer's granule
+            0xe280_0001, // add r0, r0, #1
+            0xeaff_fffe, // b .
+        ]);
+        cpu.write_register(arm::CORE[3], &0x2000u32.to_le_bytes())
+            .unwrap();
+        monitors.lock().unwrap().load(peer, 0x2030, 4);
+        cpu.set_loop_window(true).unwrap();
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(8),
+        })
+        .unwrap();
+        assert_eq!(cpu.instruction_progress(), Some(8));
+        assert_eq!(cpu.reg(0), 3);
+        let mut stored = [0; 4];
+        cpu.read_memory(0x2000, &mut stored).unwrap();
+        assert_eq!(u32::from_le_bytes(stored), 2);
+        assert_eq!(monitors.lock().unwrap().reservation(peer), None);
+    }
+
+    #[test]
+    fn device_stores_count_as_writes_while_a_reservation_is_live() {
+        unsafe fn read(_: u64, _: u32, _: *mut c_void) -> u64 {
+            0
+        }
+        unsafe fn write(_: u64, _: u32, _: u64, data: *mut c_void) {
+            let stores = unsafe { &*data.cast::<Cell<u32>>() };
+            stores.set(stores.get() + 1);
+        }
+        let (cpu, monitors, owner, _) = owned_exclusive_core(&[
+            0xe584_0000, // str r0, [r4] to the device
+            0xeaff_fffe, // b .
+        ]);
+        let stores = Cell::new(0u32);
+        unsafe {
+            cpu.map_mmio(
+                0x9000,
+                4096,
+                Mmio {
+                    read,
+                    write,
+                    data: (&stores as *const Cell<u32>).cast_mut().cast(),
+                },
+            )
+        }
+        .unwrap();
+        cpu.write_register(arm::CORE[4], &0x9000u32.to_le_bytes())
+            .unwrap();
+        let reservation = {
+            let mut monitors = monitors.lock().unwrap();
+            monitors.load(owner, 0x2000, 4);
+            monitors.save(owner)
+        };
+        cpu.set_loop_window(true).unwrap();
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(1),
+        })
+        .unwrap();
+        assert_eq!(stores.get(), 1);
+        let mut monitors = monitors.lock().unwrap();
+        // The device store leaves the RAM reservation, but a CPU-only
+        // restore from before it no longer keeps the reservation.
+        assert!(monitors.reservation(owner).is_some());
+        monitors.restore(owner, reservation);
+        assert_eq!(monitors.reservation(owner), None);
+    }
+
+    #[test]
     fn native_load_after_register_updates_uses_its_own_entry_tick() {
         unsafe fn normal_read(_: u64, _: u32, _: *mut c_void) -> u64 {
             panic!("the projected read should not fall back");
@@ -5064,7 +5759,8 @@ mod tests {
                         ..
                     })
                 ));
-                assert_eq!(cpu.instruction_progress(), Some(2));
+                // The failed third load is entered before its read faults.
+                assert_eq!(cpu.instruction_progress(), Some(3));
                 assert_eq!(loaded, 12);
             }
         }
@@ -5112,10 +5808,67 @@ mod tests {
         run(20);
         cpu.coprocessor(cp(1), Some(0x0080_1000)).unwrap();
         run(24);
-        if cfg!(target_arch = "aarch64") {
-            assert_eq!(cpu.shared.contexts.borrow().len(), 2);
-            assert_eq!(cpu.shared.control_flushes.get(), 3);
+        assert_eq!(cpu.shared.contexts.borrow().len(), 2);
+        assert_eq!(cpu.shared.control_flushes.get(), 3);
+    }
+
+    #[test]
+    fn cpsr_reads_and_writes_keep_the_translation_context() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0, 0x102000, 7).unwrap();
+        for (address, word) in [
+            (0x1000, 0xe280_0001u32), // add r0, r0, #1
+            (0x1004, 0xeaff_ffff),    // b 0x1008
+            (0x1008, 0xe280_0001),    // add r0, r0, #1
+            (0x100c, 0xeaff_fffb),    // b 0x1000
+            // The same virtual addresses with translation on.
+            (0x101000, 0xe10f_1000), // mrs r1, cpsr
+            (0x101004, 0xe128_f002), // msr cpsr_f, r2
+            (0x101008, 0xe280_0005), // add r0, r0, #5
+            (0x10100c, 0xeaff_fffb), // b 0x1000
+            (0x4000, 0x0010_0c02),
+            (0x8000, 0x0010_0c02),
+        ] {
+            cpu.write_memory(address, &word.to_le_bytes()).unwrap();
         }
+        cpu.write_register(arm::CORE[2], &0x2000_0000u32.to_le_bytes())
+            .unwrap();
+        let cp = |crn| arm::Coprocessor {
+            cp: 15,
+            crn,
+            crm: 0,
+            opc1: 0,
+            opc2: 0,
+            secure: 0,
+            wide: false,
+        };
+        let run = |expected| {
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(8),
+            })
+            .unwrap();
+            assert_eq!(cpu.instruction_progress(), Some(8));
+            assert_eq!(cpu.reg(0), expected);
+        };
+        // The untranslated code at 0x1008 stays compiled in the first
+        // context.
+        run(4);
+        cpu.coprocessor(cp(2), Some(0x4000)).unwrap();
+        cpu.coprocessor(cp(3), Some(1)).unwrap();
+        cpu.coprocessor(cp(1), Some(0x0080_0001)).unwrap();
+        run(14);
+        // A third context sets a higher context bit. The CPSR write must
+        // keep it, and a CPSR read must not see it.
+        cpu.coprocessor(cp(2), Some(0x8000)).unwrap();
+        run(24);
+        assert_eq!(cpu.shared.contexts.borrow().len(), 3);
+        let cpsr = unsafe { ffi::dynarmic_get_cpsr(cpu.inst) };
+        assert_eq!(cpu.reg(1), cpsr);
+        assert_eq!(cpsr & 0xf000_0220, 0x2000_0000);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -5297,9 +6050,63 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(cpu.instruction_progress(), Some(2));
+        assert_eq!(cpu.instruction_progress(), Some(3));
         assert_eq!(unsafe { ffi::dynarmic_get_reg(cpu.inst, 0) }, 5);
         assert_eq!(unsafe { ffi::dynarmic_get_cpsr(cpu.inst) } >> 28, 6);
+    }
+
+    #[test]
+    fn faulting_single_step_read_counts_once_without_retry() {
+        unsafe fn record_unmapped_read(
+            fault: Fault,
+            address: u64,
+            size: i32,
+            _: i64,
+            data: *mut c_void,
+        ) -> bool {
+            assert_eq!(fault, Fault::ReadUnmapped);
+            assert_eq!(address, 0x4000);
+            assert_eq!(size, 4);
+            let calls = unsafe { &*data.cast::<Cell<u32>>() };
+            calls.set(calls.get() + 1);
+            false
+        }
+
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        cpu.write_memory(0x1000, &0xe591_0000u32.to_le_bytes())
+            .unwrap(); // ldr r0, [r1]
+        cpu.write_memory(0x1004, &0xe282_2001u32.to_le_bytes())
+            .unwrap(); // add r2, r2, #1
+        cpu.write_register(arm::CORE[1], &0x4000u32.to_le_bytes())
+            .unwrap();
+        let calls = Cell::<u32>::new(0);
+        let hook = unsafe {
+            cpu.install_hook(Hook::Fault {
+                callback: record_unmapped_read,
+                data: (&calls as *const Cell<u32>).cast_mut().cast(),
+            })
+        }
+        .unwrap();
+
+        let result = cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(1),
+        });
+
+        assert!(matches!(
+            result,
+            Err(ExecutionError::Memory {
+                fault: Fault::ReadUnmapped,
+                ..
+            })
+        ));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(cpu.instruction_progress(), Some(1));
+        assert_eq!(unsafe { ffi::dynarmic_get_reg(cpu.inst, 2) }, 0);
+        cpu.remove_hook(hook).unwrap();
     }
 
     #[test]
@@ -5351,9 +6158,8 @@ mod tests {
         assert!(skipped_inside_loop);
     }
 
-    #[cfg(target_arch = "aarch64")]
     #[test]
-    fn arm64_shift_count_loop_keeps_exact_budget_and_code_visibility() {
+    fn shift_count_loop_keeps_exact_budget_and_code_visibility() {
         let cpu = Core::new(Model::CortexA7).unwrap();
         cpu.map_zeroed(0x1000, 4096, 7).unwrap();
         for (index, word) in [
@@ -5443,6 +6249,88 @@ mod tests {
                 assert_eq!(unsafe { ffi::dynarmic_get_cpsr(cpu.inst) } & 0x9f, 0x92);
             }
         }
+    }
+
+    #[test]
+    fn architectural_exception_hook_observes_irq_entry_without_watching_instructions() {
+        struct Probe {
+            cpu: *const Core,
+            hook: Cell<Option<HookId>>,
+            later_hook: Cell<Option<HookId>>,
+            seen: RefCell<Vec<(arm::Exception, u32, u32, u32, u32)>>,
+        }
+        unsafe fn entered(exception: arm::Exception, data: *mut c_void) {
+            let probe = unsafe { &*data.cast::<Probe>() };
+            let cpu = unsafe { &*probe.cpu };
+            let mut spsr = [0; 4];
+            cpu.read_register(arm::SPSR, &mut spsr).unwrap();
+            probe.seen.borrow_mut().push((
+                exception,
+                cpu.reg(15),
+                cpu.reg(14),
+                cpu.cpsr(),
+                u32::from_le_bytes(spsr),
+            ));
+            // Removing a hook from its callback must not hold a borrow across
+            // callback invocation or invalidate instruction observers.
+            cpu.remove_hook(probe.hook.get().unwrap()).unwrap();
+            cpu.remove_hook(probe.later_hook.get().unwrap()).unwrap();
+        }
+        unsafe fn removed(exception: arm::Exception, data: *mut c_void) {
+            assert_eq!(exception, arm::Exception::Irq);
+            let calls = unsafe { &*data.cast::<Cell<u32>>() };
+            calls.set(calls.get() + 1);
+        }
+
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0, 4096, 7).unwrap();
+        cpu.write_memory(0x18, &0xe3a0_0007u32.to_le_bytes())
+            .unwrap(); // mov r0, #7
+        cpu.write_memory(0x1c, &0xe280_0001u32.to_le_bytes())
+            .unwrap(); // add r0, r0, #1
+        let probe = Probe {
+            cpu: &cpu,
+            hook: Cell::new(None),
+            later_hook: Cell::new(None),
+            seen: RefCell::new(Vec::new()),
+        };
+        let hook = unsafe {
+            cpu.install_hook(Hook::Exception {
+                callback: entered,
+                data: (&probe as *const Probe).cast_mut().cast(),
+            })
+        }
+        .unwrap();
+        probe.hook.set(Some(hook));
+        let later_calls = Cell::<u32>::new(0);
+        let later_hook = unsafe {
+            cpu.install_hook(Hook::Exception {
+                callback: removed,
+                data: (&later_calls as *const Cell<u32>).cast_mut().cast(),
+            })
+        }
+        .unwrap();
+        probe.later_hook.set(Some(later_hook));
+
+        assert!(cpu.shared.watched_pcs().unwrap().is_empty());
+        cpu.set_loop_window(true).unwrap();
+        cpu.set_cpsr(0x13).unwrap();
+        cpu.set_interrupt(Interrupt::Irq, true).unwrap();
+        cpu.run(Run {
+            begin: 0x100,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(2),
+        })
+        .unwrap();
+
+        assert_eq!(
+            probe.seen.borrow().as_slice(),
+            &[(arm::Exception::Irq, 0x18, 0x104, 0x192, 0x13)]
+        );
+        assert!(cpu.shared.exception_hooks.borrow().is_empty());
+        assert_eq!(later_calls.get(), 0);
+        assert_eq!(cpu.reg(0), 8);
     }
 
     #[test]
@@ -5646,7 +6534,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn restoring_division_matches_steps_and_watches_its_back_edge() {
         let code = 0x1000;
@@ -5754,7 +6641,7 @@ mod tests {
         assert_eq!(mapped, run(false, 0x2000));
         let unmapped = run(true, 0x4000);
         assert_eq!(unmapped.0.unwrap_err(), "read-unmapped");
-        assert_eq!(unmapped.1, Some(1));
+        assert_eq!(unmapped.1, Some(2));
         assert_eq!(unmapped, run(false, 0x4000));
     }
 
@@ -5833,16 +6720,94 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(cpu.instruction_progress(), Some(2));
+        assert_eq!(cpu.instruction_progress(), Some(3));
         assert_eq!(unsafe { ffi::dynarmic_get_cpsr(cpu.inst) } >> 28, 2);
         cpu.read_memory(ram, &mut output).unwrap();
         assert_eq!(u16::from_le_bytes(output), 0x8002);
     }
 
     #[test]
-    fn translated_vfp_arithmetic_tracks_enable_and_privilege() {
+    #[cfg(target_arch = "aarch64")]
+    fn a_vfp_enable_change_keeps_inline_pages() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 0x3000, 7).unwrap();
+        cpu.coprocessor(
+            arm::Coprocessor {
+                cp: 15,
+                crn: 1,
+                crm: 0,
+                opc1: 0,
+                opc2: 2,
+                secure: 0,
+                wide: false,
+            },
+            Some(0x0050_0000),
+        )
+        .unwrap();
+        cpu.set_cpsr(0xd3).unwrap();
+        cpu.write_memory(0x1000, &0xe580_1000u32.to_le_bytes()) // str r1, [r0]
+            .unwrap();
+        cpu.write_memory(0x1004, &0xeaff_fffeu32.to_le_bytes()) // b .
+            .unwrap();
+        cpu.set_reg(0, 0x3000);
+        let run = |begin, count| {
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(count),
+            })
+            .unwrap();
+        };
+        run(0x1000, 2);
+        let inline = cpu.shared.inline_page(0x3000);
+        assert!(!inline.is_null());
+        let flushes = cpu.shared.control_flushes.get();
+        cpu.set_fpexc(1 << 30).unwrap();
+        run(0x1004, 2);
+        assert_eq!(cpu.shared.control_flushes.get(), flushes);
+        assert_eq!(cpu.shared.inline_page(0x3000), inline);
+        // Leaving the privileged mode changes page permissions.
+        cpu.set_cpsr(0xd0).unwrap();
+        run(0x1004, 2);
+        assert!(cpu.shared.inline_page(0x3000).is_null());
+    }
+
+    #[test]
+    fn a7_reset_cpacr_permissions_control_vfp_access() {
         let cpu = Core::new(Model::CortexA7).unwrap();
         cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        let actlr = arm::Coprocessor {
+            cp: 15,
+            crn: 1,
+            crm: 0,
+            opc1: 0,
+            opc2: 1,
+            secure: 0,
+            wide: false,
+        };
+        assert_eq!(cpu.coprocessor(actlr, None).unwrap(), 0);
+        let scr = arm::Coprocessor {
+            cp: 15,
+            crn: 1,
+            crm: 1,
+            opc1: 0,
+            opc2: 0,
+            secure: 0,
+            wide: false,
+        };
+        let nsacr = arm::Coprocessor {
+            cp: 15,
+            crn: 1,
+            crm: 1,
+            opc1: 0,
+            opc2: 2,
+            secure: 0,
+            wide: false,
+        };
+        assert_eq!(cpu.coprocessor(scr, None).unwrap(), 0);
+        assert_eq!(cpu.coprocessor(nsacr, None).unwrap(), 0);
         // Supervisor-only access to CP10 and CP11.
         let cpacr = arm::Coprocessor {
             cp: 15,
@@ -5853,7 +6818,7 @@ mod tests {
             secure: 0,
             wide: false,
         };
-        cpu.coprocessor(cpacr, Some(0x0050_0000)).unwrap();
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), 0);
         cpu.set_cpsr(0xd3).unwrap();
         cpu.set_fpexc(1 << 30).unwrap();
         for (index, word) in [
@@ -5873,6 +6838,8 @@ mod tests {
             .unwrap();
         cpu.write_register(arm::CORE[1], &2.0f32.to_bits().to_le_bytes())
             .unwrap();
+        cpu.write_register(arm::CORE[2], &0xdead_beefu32.to_le_bytes())
+            .unwrap();
         let run = |begin, count| {
             cpu.set_loop_window(true).unwrap();
             cpu.run(Run {
@@ -5882,6 +6849,18 @@ mod tests {
                 instructions: Some(count),
             })
         };
+        assert!(matches!(
+            run(0x1010, 1),
+            Err(ExecutionError::InvalidInstruction(_))
+        ));
+        let mut r2 = [0; 4];
+        cpu.read_register(arm::CORE[2], &mut r2).unwrap();
+        assert_eq!(u32::from_le_bytes(r2), 0xdead_beef);
+        let mut pc = [0; 4];
+        cpu.read_register(arm::PC, &mut pc).unwrap();
+        assert_eq!(u32::from_le_bytes(pc), 0x1010);
+        cpu.coprocessor(cpacr, Some(0x0050_0000)).unwrap();
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), 0x0050_0000);
         run(0x1000, 5).unwrap();
         assert_eq!(
             unsafe { ffi::dynarmic_get_reg(cpu.inst, 2) },
@@ -5910,6 +6889,21 @@ mod tests {
             unsafe { ffi::dynarmic_get_reg(cpu.inst, 2) },
             13.0f32.to_bits()
         );
+        cpu.write_register(arm::CORE[2], &0xdead_beefu32.to_le_bytes())
+            .unwrap();
+        cpu.coprocessor(cpacr, Some(0)).unwrap();
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), 0);
+        assert!(matches!(
+            run(0x1010, 1),
+            Err(ExecutionError::InvalidInstruction(_))
+        ));
+        cpu.read_register(arm::CORE[2], &mut r2).unwrap();
+        assert_eq!(u32::from_le_bytes(r2), 0xdead_beef);
+        cpu.read_register(arm::PC, &mut pc).unwrap();
+        assert_eq!(u32::from_le_bytes(pc), 0x1010);
+        // The following host-rounding comparison requires guest CP10/CP11
+        // access, so declare that permission explicitly.
+        cpu.coprocessor(cpacr, Some(0x0050_0000)).unwrap();
 
         #[cfg(target_arch = "aarch64")]
         {
@@ -5942,6 +6936,235 @@ mod tests {
             assert_eq!(nearest, 1.0f32.to_bits());
             assert_eq!(upward, 1.0f32.to_bits() + 2);
         }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let read_mxcsr = || {
+                let mut value = 0u32;
+                let pointer: *mut u32 = &mut value;
+                unsafe { std::arch::asm!("stmxcsr dword ptr [{p}]", p = in(reg) pointer) };
+                value
+            };
+            let write_mxcsr = |value: u32| {
+                let pointer: *const u32 = &value;
+                unsafe { std::arch::asm!("ldmxcsr dword ptr [{p}]", p = in(reg) pointer) };
+            };
+            let saved = read_mxcsr();
+            // Exceptions masked, no flags and rounding upwards: the guest's
+            // MXCSR for an FPSCR that only selects round towards plus infinity.
+            let host = 0x5f80;
+            let round_up = 1 << 22;
+            cpu.write_register(arm::CORE[0], &1.0f32.to_bits().to_le_bytes())
+                .unwrap();
+            cpu.write_register(arm::CORE[1], &0x3380_0000u32.to_le_bytes())
+                .unwrap(); // Half an ULP at 1.0.
+            // Translating the blocks first keeps the translator's own flags
+            // out of the host MXCSR that the runs below start with.
+            unsafe { ffi::dynarmic_set_fpscr(cpu.inst, round_up) };
+            run(0x1000, 5).unwrap();
+            unsafe { ffi::dynarmic_set_fpscr(cpu.inst, 0) };
+            write_mxcsr(host);
+            let different_modes = run(0x1000, 5);
+            let different_host = read_mxcsr();
+            let nearest = unsafe { ffi::dynarmic_get_reg(cpu.inst, 2) };
+            unsafe { ffi::dynarmic_set_fpscr(cpu.inst, round_up) };
+            write_mxcsr(host);
+            let equal_modes = run(0x1000, 5);
+            let equal_host = read_mxcsr();
+            let upward = unsafe { ffi::dynarmic_get_reg(cpu.inst, 2) };
+            let fpscr = unsafe { ffi::dynarmic_get_fpscr(cpu.inst) };
+            write_mxcsr(saved);
+            different_modes.unwrap();
+            equal_modes.unwrap();
+            assert_eq!(different_host, host);
+            assert_eq!(equal_host, host);
+            assert_eq!(nearest, 1.0f32.to_bits());
+            assert_eq!(upward, 1.0f32.to_bits() + 2);
+            // The guest records the inexact sum, but the host's MXCSR keeps
+            // no flag from it.
+            assert_ne!(fpscr & 0x10, 0);
+        }
+    }
+
+    #[test]
+    fn a7_guest_actlr_writes_obey_nonsecure_nsacr_permission() {
+        const SMP: u32 = 1 << 6;
+        const NS_SMP: u32 = 1 << 18;
+        const ACTLR_MASK: u32 = 0x1000_fc40;
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        cpu.write_memory(0x1000, &0xee01_0f30u32.to_le_bytes())
+            .unwrap(); // mcr p15, 0, r0, c1, c0, 1: ACTLR.
+        cpu.set_cpsr(0xd3).unwrap();
+
+        let cp15 = |crn, crm, opc2| arm::Coprocessor {
+            cp: 15,
+            opc1: 0,
+            crn,
+            crm,
+            opc2,
+            secure: 0,
+            wide: false,
+        };
+        let actlr = cp15(1, 0, 1);
+        let scr = cp15(1, 1, 0);
+        let nsacr = cp15(1, 1, 2);
+        let guest_write = |value: u32| {
+            cpu.write_register(arm::CORE[0], &value.to_le_bytes())
+                .unwrap();
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin: 0x1000,
+                until: Some(0x1004),
+                watchdog_us: 0,
+                instructions: Some(1),
+            })
+            .unwrap();
+        };
+
+        // Host register setup remains raw apart from architectural writable bits.
+        cpu.coprocessor(actlr, Some(u64::from(u32::MAX))).unwrap();
+        assert_eq!(cpu.coprocessor(actlr, None).unwrap(), u64::from(ACTLR_MASK));
+
+        // Non-secure SVC cannot alter ACTLR without NSACR.NS_SMP.
+        cpu.coprocessor(scr, Some(1)).unwrap();
+        cpu.coprocessor(nsacr, Some(0)).unwrap();
+        guest_write(0);
+        assert_eq!(cpu.coprocessor(actlr, None).unwrap(), u64::from(ACTLR_MASK));
+
+        // With NSACR.NS_SMP set, Non-secure code can alter SMP only.
+        cpu.coprocessor(nsacr, Some(u64::from(NS_SMP))).unwrap();
+        guest_write(0);
+        assert_eq!(
+            cpu.coprocessor(actlr, None).unwrap(),
+            u64::from(ACTLR_MASK & !SMP)
+        );
+
+        // Monitor is Secure even while SCR.NS is set, so it can write all bits.
+        cpu.coprocessor(actlr, Some(u64::from(ACTLR_MASK))).unwrap();
+        cpu.coprocessor(nsacr, Some(0)).unwrap();
+        cpu.set_cpsr(0xd6).unwrap();
+        guest_write(0);
+        assert_eq!(cpu.coprocessor(actlr, None).unwrap(), 0);
+
+        // Hyp follows SCR.NS and cannot bypass the same denied Non-secure write.
+        cpu.coprocessor(actlr, Some(u64::from(ACTLR_MASK))).unwrap();
+        // This wrapper does not expose Hyp mode through its public bank model;
+        // set only the backend mode needed to exercise the CP15 callback.
+        unsafe { ffi::dynarmic_set_cpsr(cpu.inst, 0xda) };
+        guest_write(0);
+        assert_eq!(cpu.coprocessor(actlr, None).unwrap(), u64::from(ACTLR_MASK));
+    }
+
+    #[test]
+    fn a7_guest_cpacr_fields_obey_nsacr_security_permissions() {
+        const CPACR_FULL: u32 = 0xc0f0_0000;
+        const CPACR_CP_FIELDS: u32 = 0x00f0_0000;
+        const NSACR_CP10_CP11: u32 = (1 << 10) | (1 << 11);
+        const NSACR_ASE_D32: u32 = (1 << 15) | (1 << 14);
+
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        for (index, word) in [
+            0xee11_1f50u32, // mrc p15, 0, r1, c1, c0, 2: CPACR.
+            0xee01_0f50,    // mcr p15, 0, r0, c1, c0, 2: CPACR.
+            0xee00_0a10,    // vmov s0, r0.
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cpu.write_memory(0x1000 + index as u64 * 4, &word.to_le_bytes())
+                .unwrap();
+        }
+
+        let cp15 = |crn, crm, opc2| arm::Coprocessor {
+            cp: 15,
+            opc1: 0,
+            crn,
+            crm,
+            opc2,
+            secure: 0,
+            wide: false,
+        };
+        let cpacr = cp15(1, 0, 2);
+        let scr = cp15(1, 1, 0);
+        let nsacr = cp15(1, 1, 2);
+        let run_one = |address: u64| {
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin: address,
+                until: Some(address + 4),
+                watchdog_us: 0,
+                instructions: Some(1),
+            })
+        };
+        let guest_read = || {
+            run_one(0x1000).unwrap();
+            cpu.reg(1)
+        };
+        let guest_write = |value: u32| {
+            cpu.write_register(arm::CORE[0], &value.to_le_bytes())
+                .unwrap();
+            run_one(0x1004).unwrap();
+        };
+
+        // Host register setup is raw. Non-secure CPACR reads show denied
+        // CP10/CP11 as zero and writes preserve their shared Secure fields.
+        cpu.coprocessor(cpacr, Some(u64::from(CPACR_FULL))).unwrap();
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), u64::from(CPACR_FULL));
+        cpu.coprocessor(scr, Some(1)).unwrap();
+        cpu.coprocessor(nsacr, Some(0)).unwrap();
+        cpu.set_cpsr(0xd3).unwrap(); // Non-secure SVC, with SCR.NS set.
+        assert_eq!(guest_read(), 0xc000_0000); // ASEDIS and D32DIS remain visible.
+        guest_write(0);
+        assert_eq!(
+            cpu.coprocessor(cpacr, None).unwrap(),
+            u64::from(CPACR_CP_FIELDS)
+        );
+        assert_eq!(guest_read(), 0);
+        cpu.set_fpexc(1 << 30).unwrap();
+        assert!(matches!(
+            run_one(0x1008),
+            Err(ExecutionError::InvalidInstruction(_))
+        ));
+
+        // Secure PL1 sees the underlying shared CP10/CP11 fields and can
+        // update them despite NSACR denying Non-secure access.
+        cpu.coprocessor(scr, Some(0)).unwrap();
+        cpu.set_cpsr(0xd3).unwrap();
+        assert_eq!(guest_read(), CPACR_CP_FIELDS);
+        guest_write(0);
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), 0);
+
+        // Granting both coprocessors exposes the fields and lets Non-secure
+        // VFP execution pass the same effective-permission check.
+        cpu.coprocessor(cpacr, Some(u64::from(CPACR_FULL))).unwrap();
+        cpu.coprocessor(scr, Some(1)).unwrap();
+        cpu.coprocessor(nsacr, Some(u64::from(NSACR_CP10_CP11)))
+            .unwrap();
+        cpu.set_cpsr(0xd3).unwrap();
+        assert_eq!(guest_read(), CPACR_FULL);
+        run_one(0x1008).unwrap();
+        guest_write(0);
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), 0);
+
+        // NSASEDIS and NSD32DIS force their CPACR bits high and make their
+        // writes read-only in Non-secure state.
+        cpu.coprocessor(cpacr, Some(u64::from(CPACR_FULL))).unwrap();
+        cpu.coprocessor(nsacr, Some(u64::from(NSACR_CP10_CP11 | NSACR_ASE_D32)))
+            .unwrap();
+        guest_write(0);
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), 0xc000_0000);
+        assert_eq!(guest_read(), 0xc000_0000);
+
+        // Monitor remains Secure even with SCR.NS set, so it sees and writes
+        // all CPACR fields while NSACR denies them to Non-secure modes.
+        cpu.coprocessor(cpacr, Some(u64::from(CPACR_FULL))).unwrap();
+        cpu.coprocessor(nsacr, Some(0)).unwrap();
+        cpu.set_cpsr(0xd6).unwrap();
+        assert_eq!(guest_read(), CPACR_FULL);
+        guest_write(0);
+        assert_eq!(cpu.coprocessor(cpacr, None).unwrap(), 0);
     }
 
     #[test]
@@ -5983,9 +7206,7 @@ mod tests {
             core.read_register(arm::CORE[0], &mut bytes).unwrap();
             assert_eq!(u32::from_le_bytes(bytes), expected);
         }
-        if cfg!(target_arch = "aarch64") {
-            assert_eq!(core.shared.contexts.borrow().len(), 2);
-        }
+        assert_eq!(core.shared.contexts.borrow().len(), 2);
         assert_eq!(core.shared.memory_flushes.get(), 0);
 
         // Rewrite a live table entry without changing TTBR, then return to
@@ -6001,11 +7222,64 @@ mod tests {
         })
         .unwrap();
         assert_eq!(unsafe { ffi::dynarmic_get_reg(core.inst, 0) }, 120);
-        if cfg!(target_arch = "aarch64") {
-            assert_eq!(core.shared.contexts.borrow().len(), 2);
-        }
+        assert_eq!(core.shared.contexts.borrow().len(), 2);
         assert_eq!(core.shared.memory_flushes.get(), 1);
     }
+    #[test]
+    fn blocks_sharing_a_page_follow_each_rewrite_of_its_descriptor() {
+        let core = Core::new(Model::CortexA7).unwrap();
+        core.map_zeroed(0, 0x102000, 7).unwrap();
+        // Two blocks in one page branch to each other: add r0, then add r1.
+        for (base, step) in [(0x1000, 1u32), (0x101000, 2)] {
+            for (offset, word) in [
+                (0, 0xe280_0000 | step),
+                (4, 0xea00_003d),
+                (0x100, 0xe281_1000 | step),
+                (0x104, 0xeaff_ffbd),
+            ] {
+                core.write_memory(base + offset, &u32::to_le_bytes(word))
+                    .unwrap();
+            }
+        }
+        let cp = |crn| arm::Coprocessor {
+            cp: 15,
+            crn,
+            crm: 0,
+            opc1: 0,
+            opc2: 0,
+            secure: 0,
+            wide: false,
+        };
+        core.coprocessor(cp(3), Some(1)).unwrap();
+        core.coprocessor(cp(2), Some(0x4000)).unwrap();
+        core.coprocessor(cp(1), Some(0x0080_0001)).unwrap();
+        // Each rewrite of the live section entry must drop both blocks,
+        // including the one translated after the first block of the page.
+        for (section, expected, flushes) in [
+            (0x0000_0c02u32, 10, 0),
+            (0x0010_0c02, 30, 1),
+            (0x0000_0c02, 40, 2),
+        ] {
+            core.write_memory(0x4000, &section.to_le_bytes()).unwrap();
+            core.set_loop_window(true).unwrap();
+            core.run(Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(40),
+            })
+            .unwrap();
+            assert_eq!(core.instruction_progress(), Some(40));
+            for register in [0, 1] {
+                assert_eq!(
+                    unsafe { ffi::dynarmic_get_reg(core.inst, register) },
+                    expected
+                );
+            }
+            assert_eq!(core.shared.memory_flushes.get(), flushes);
+        }
+    }
+
     #[test]
     fn section_translation_reuses_one_descriptor_and_checks_rewrites() {
         let core = Core::new(Model::CortexA7).unwrap();
@@ -6222,6 +7496,22 @@ mod tests {
         }
     }
 
+    struct ProgressEntries {
+        cpu: *const Core,
+        progress: Vec<u64>,
+        stop_at: Option<u64>,
+    }
+
+    unsafe fn record_progress(pc: u64, _: u32, data: *mut c_void) {
+        let entries = unsafe { &mut *data.cast::<ProgressEntries>() };
+        entries
+            .progress
+            .push(unsafe { (*entries.cpu).instruction_progress().unwrap() });
+        if entries.stop_at == Some(pc) {
+            unsafe { (*entries.cpu).stop_before_instruction() }.unwrap();
+        }
+    }
+
     /// Eight `add r0, r0, #1` at 0x1000 and a hook on 0x1010.
     fn watched_adds(entries: &mut Entries) -> Box<Core> {
         let cpu = Box::new(Core::new(Model::CortexA7).unwrap());
@@ -6244,6 +7534,49 @@ mod tests {
         .unwrap();
         cpu.set_loop_window(true).unwrap();
         cpu
+    }
+
+    #[test]
+    fn a_watched_range_lists_its_halfword_entries() {
+        let mut entries = Entries {
+            cpu: std::ptr::null(),
+            seen: vec![],
+            stop_at: None,
+        };
+        let cpu = Box::new(Core::new(Model::CortexA7).unwrap());
+        cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+        for i in 0..8 {
+            cpu.write_memory(0x1000 + i * 4, &0xe280_0001u32.to_le_bytes())
+                .unwrap();
+        }
+        entries.cpu = &*cpu;
+        unsafe {
+            cpu.install_hook(Hook::Instruction {
+                callback: record_entry,
+                data: (&mut entries as *mut Entries).cast(),
+                range: HookRange::Inclusive {
+                    begin: 0x1003,
+                    end: 0x100c,
+                },
+            })
+        }
+        .unwrap();
+        // Thumb entries would sit at the halfwords between the words.
+        assert_eq!(
+            cpu.shared.watched_pcs().as_deref(),
+            Some(&[0x1004u32, 0x1006, 0x1008, 0x100a, 0x100c][..])
+        );
+        // ARM code still exits at, and observes, only its own entries.
+        cpu.set_loop_window(true).unwrap();
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(8),
+        })
+        .unwrap();
+        assert_eq!(cpu.reg(0), 8);
+        assert_eq!(entries.seen, [0x1004, 0x1008, 0x100c]);
     }
 
     #[test]
@@ -6281,6 +7614,153 @@ mod tests {
     }
 
     #[test]
+    fn every_observer_of_an_entry_runs_until_one_stops() {
+        for stopper in [None, Some(1)] {
+            let mut first = Entries {
+                cpu: std::ptr::null(),
+                seen: vec![],
+                stop_at: None,
+            };
+            let cpu = watched_adds(&mut first);
+            // More observers of the same entry than the inline slots hold.
+            let mut more: Vec<Box<Entries>> = (0..5)
+                .map(|index| {
+                    Box::new(Entries {
+                        cpu: &*cpu,
+                        seen: vec![],
+                        stop_at: (stopper == Some(index)).then_some(0x1010),
+                    })
+                })
+                .collect();
+            for entries in &mut more {
+                unsafe {
+                    cpu.install_hook(Hook::Instruction {
+                        callback: record_entry,
+                        data: (&mut **entries as *mut Entries).cast(),
+                        range: HookRange::Inclusive {
+                            begin: 0x1000,
+                            end: 0x1010,
+                        },
+                    })
+                }
+                .unwrap();
+            }
+            cpu.run(Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(8),
+            })
+            .unwrap();
+            assert_eq!(first.seen, [0x1010]);
+            for (index, entries) in more.iter().enumerate() {
+                let observed = stopper.is_none_or(|stopper| index <= stopper);
+                assert_eq!(
+                    entries.seen.last() == Some(&0x1010),
+                    observed,
+                    "observer {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn a_budget_shorter_than_the_block_steps_its_tail() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+        for i in 0..8 {
+            cpu.write_memory(0x1000 + i * 4, &0xe280_0001u32.to_le_bytes())
+                .unwrap();
+        }
+        cpu.write_memory(0x1020, &0xeaff_fffeu32.to_le_bytes())
+            .unwrap();
+        cpu.set_loop_window(true).unwrap();
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(5),
+        })
+        .unwrap();
+        assert_eq!(cpu.instruction_progress(), Some(5));
+        assert_eq!((cpu.reg(0), cpu.reg(15)), (5, 0x1014));
+        // The eight-entry block does not fit, so the run steps all five
+        // instead of retrying a shorter block after each step.
+        assert_eq!(cpu.shared.native_attempts.get(), 1);
+        cpu.set_loop_window(true).unwrap();
+        cpu.run(Run {
+            begin: 0x1014,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(4),
+        })
+        .unwrap();
+        assert_eq!((cpu.reg(0), cpu.reg(15)), (8, 0x1020));
+    }
+
+    #[test]
+    fn a_word_fill_outside_watched_entries_clears_live_reservations() {
+        let mut entries = Entries {
+            cpu: std::ptr::null(),
+            seen: vec![],
+            stop_at: None,
+        };
+        let (cpu, monitors, owner, peer) = owned_exclusive_core(&[
+            0xe480_1004, // str r1, [r0], #4
+            0xe252_2001, // subs r2, r2, #1
+            0x1aff_fffc, // bne 0x1000
+            0xeaff_fffe, // b .
+        ]);
+        entries.cpu = &cpu;
+        let watch = |entries: &mut Entries, pc| unsafe {
+            cpu.install_hook(Hook::Instruction {
+                callback: record_entry,
+                data: (entries as *mut Entries).cast(),
+                range: HookRange::Inclusive { begin: pc, end: pc },
+            })
+        };
+        let fill = || {
+            for (reg, value) in [0x2000u32, 0x5a5a_5a5a, 32].into_iter().enumerate() {
+                cpu.write_register(arm::CORE[reg], &value.to_le_bytes())
+                    .unwrap();
+            }
+            {
+                let mut monitors = monitors.lock().unwrap();
+                monitors.load(peer, 0x2040, 4);
+                monitors.load(owner, 0x3000, 4);
+            }
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(97),
+            })
+            .unwrap();
+            let mut filled = [0; 132];
+            cpu.read_memory(0x2000, &mut filled).unwrap();
+            assert!(filled[..128].iter().all(|&byte| byte == 0x5a));
+            assert_eq!(filled[128..], [0; 4]);
+            assert_eq!(cpu.reg(15), 0x100c);
+            let monitors = monitors.lock().unwrap();
+            assert_eq!(monitors.reservation(peer), None);
+            assert!(monitors.reservation(owner).is_some());
+        };
+        watch(&mut entries, 0x100c).unwrap();
+        fill();
+        let skipped = cpu.loops.skipped.get();
+        assert!(skipped > 0);
+        assert_eq!(entries.seen, [0x100c]);
+        // A watched entry inside the loop sees every iteration.
+        watch(&mut entries, 0x1004).unwrap();
+        entries.seen.clear();
+        fill();
+        assert_eq!(cpu.loops.skipped.get(), skipped);
+        assert_eq!(entries.seen.len(), 33);
+    }
+
+    #[test]
     fn stopping_before_a_watched_entry_leaves_it_to_the_next_run() {
         let mut entries = Entries {
             cpu: std::ptr::null(),
@@ -6309,5 +7789,67 @@ mod tests {
         .unwrap();
         assert_eq!(cpu.reg(0), 8);
         assert_eq!(entries.seen, [0x1010, 0x1010]);
+    }
+
+    #[test]
+    fn observer_progress_counts_each_entered_entry_and_keeps_stop_and_budget_boundaries() {
+        let mut entries = ProgressEntries {
+            cpu: std::ptr::null(),
+            progress: vec![],
+            stop_at: Some(0x1010),
+        };
+        let cpu = Box::new(Core::new(Model::CortexA7).unwrap());
+        cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+        for i in 0..8 {
+            cpu.write_memory(0x1000 + i * 4, &0xe280_0001u32.to_le_bytes())
+                .unwrap();
+        }
+        entries.cpu = &*cpu;
+        unsafe {
+            cpu.install_hook(Hook::Instruction {
+                callback: record_progress,
+                data: (&mut entries as *mut ProgressEntries).cast(),
+                range: HookRange::All,
+            })
+        }
+        .unwrap();
+
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(8),
+        })
+        .unwrap();
+        assert_eq!(entries.progress, [1, 2, 3, 4, 5]);
+        assert_eq!(cpu.instruction_progress(), Some(4));
+        assert_eq!(cpu.reg(0), 4);
+        assert_eq!(cpu.reg(15), 0x1010);
+
+        entries.progress.clear();
+        entries.stop_at = None;
+        cpu.run(Run {
+            begin: 0x1010,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(4),
+        })
+        .unwrap();
+        assert_eq!(entries.progress, [1, 2, 3, 4]);
+        assert_eq!(cpu.instruction_progress(), Some(4));
+        assert_eq!(cpu.reg(0), 8);
+        assert_eq!(cpu.reg(15), 0x1020);
+    }
+
+    #[test]
+    fn observer_progress_does_not_double_count_stepping_or_batch_accesses() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.last_progress.set(7);
+        cpu.shared.thumb_stepping.set(true);
+        cpu.shared.observing_entry.set(true);
+        assert_eq!(cpu.instruction_progress(), Some(8));
+
+        cpu.shared.access_progress.set(Some(13));
+        assert_eq!(cpu.instruction_progress(), Some(13));
     }
 }

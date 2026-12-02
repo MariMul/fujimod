@@ -5,12 +5,18 @@ on:
   # caches with pull requests, and pull request runs only read them.
   push:
     branches: [main]
-  # PR CI calls this with the pull request's head commit.
+  # PR CI calls this with the pull request's head commit and main's head,
+  # and every job tests the merge of the two.
   workflow_call:
     inputs:
       ref:
         description: Commit to check out and test
         required: true
+        type: string
+      merge:
+        description: Commit to merge into ref before testing (main's head for a pull request)
+        required: false
+        default: ''
         type: string
 permissions:
   contents: read
@@ -35,6 +41,41 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        # PR CI's merge, repeated here: the pull request's head checked out
+        # as usual (shallow, with its Git LFS files), the history the merge
+        # needs fetched without blobs, main's head merged in, then submodules
+        # and Git LFS files brought to the merged tree. Inline, because the
+        # pull request's own checkout may predate any shared script.
+        # Blobs come lazily from GitHub, which can refuse such a fetch
+        # ("upload-pack: not our ref"). A merge that stops without conflicted
+        # files is retried after fetching main and the head with all their
+        # blobs; network failures are retried too.
+        run: &merge-onto-main |
+          merged=; filter=--filter=blob:none; extra=
+          for attempt in 1 2 3 4; do
+            unshallow=; [ -f "$(git rev-parse --git-dir)/shallow" ] && unshallow=--unshallow
+            if git fetch --no-tags $filter $unshallow origin "$MAIN" $extra; then
+              if git -c user.name='PR CI' -c user.email=pr-ci@invalid merge --no-edit --no-ff \
+                -m "PR CI: merge main $MAIN" "$MAIN"; then
+                merged=1; break
+              fi
+              if [ -n "$(git ls-files --unmerged)" ]; then
+                echo "::error::The pull request conflicts with main; rebase it"; exit 1
+              fi
+              git merge --abort 2> /dev/null || git reset -q --hard HEAD
+              filter='--refetch --no-filter'; extra=$(git rev-parse HEAD)
+            fi
+            echo "::warning::Fetching main's objects from GitHub failed (attempt $attempt); retrying"
+            sleep $((attempt * 15))
+          done
+          [ -n "$merged" ] || { echo "::error::Could not fetch main's objects from GitHub; re-run this job"; exit 1; }
+          if [ -d .git/modules ]; then git submodule update --init --recursive; fi
+          if git config --get filter.lfs.smudge > /dev/null; then git lfs checkout; fi
+          echo "Testing $(git rev-parse HEAD), main $MAIN merged in"
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'
@@ -55,6 +96,11 @@ jobs:
           persist-credentials: false
           submodules: recursive
           lfs: true
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
         with:
           desktop: 'true'
@@ -78,6 +124,11 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'
@@ -104,6 +155,11 @@ jobs:
           persist-credentials: false
           submodules: recursive
           lfs: true
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
       - run: mise run rust-test-archive
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -124,6 +180,11 @@ jobs:
           persist-credentials: false
           submodules: recursive
           lfs: true
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
       - run: mise run rust-doc-test
 
@@ -143,6 +204,11 @@ jobs:
           persist-credentials: false
           submodules: recursive
           lfs: true
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
         with:
           build: 'false'
@@ -163,6 +229,11 @@ jobs:
           persist-credentials: false
           submodules: recursive
           lfs: true
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
         with:
           desktop: 'true'
@@ -179,6 +250,11 @@ jobs:
           persist-credentials: false
           submodules: recursive
           lfs: true
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
       - run: mise run python-test
 
@@ -192,6 +268,11 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           lfs: true
           persist-credentials: false
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'

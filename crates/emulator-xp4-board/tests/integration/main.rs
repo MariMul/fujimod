@@ -2,6 +2,8 @@
 
 mod bank_control;
 
+mod bus_dram;
+
 mod byte_i2c;
 mod card_media;
 mod coherent_scanout;
@@ -33,3 +35,5 @@ mod still_develop;
 mod still_resize;
 mod support;
 mod write_ranges;
+
+mod sensor_single_read;

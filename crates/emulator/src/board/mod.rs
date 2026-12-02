@@ -330,6 +330,8 @@ struct State {
     mprofile: Vec<Option<mprofile::ProfileSlot>>,
     aprofile: Vec<Option<aprofile::Profile>>,
     armv7a: Vec<Option<armv7a::Profile>>,
+    /// ARMv7-A engines that complete an SEV nothing waits for themselves.
+    send_events: Vec<Option<std::sync::Arc<fujimod_emulator_cpu::armv7a::SendEvents>>>,
     // Observational, outside keyframes: IRQ and disabled-VFP entries the
     // board performed on ARMv7-A cores.
     armv7a_entries: Vec<fujimod_emulator_cpu::armv7a::Entries>,
@@ -679,6 +681,13 @@ pub struct Board {
     // Native hooks hold raw pointers into each box; boxing keeps them stable as the Vec grows.
     #[allow(clippy::vec_box)]
     watches: Vec<Box<observe::Watch>>,
+    /// The CPU hooks of `watches`, in installation order.
+    watch_hooks: Vec<observe::WatchHook>,
+    /// A watch recorded a first entry since the hooks were last fitted.
+    watch_recorded: Rc<Cell<bool>>,
+    /// The board instruction count before which recorded watches keep their
+    /// hooks, and the interval to the next such count.
+    watch_prune: Cell<(u64, u64)>,
     entries: Rc<RefCell<observe::Entries>>,
     // Native hooks hold raw pointers into each box; boxing keeps them stable as the Vec grows.
     #[allow(clippy::vec_box)]
@@ -1039,6 +1048,9 @@ impl Board {
             return Err("board processors have different physical exclusive domains".into());
         }
         let count = bus.len();
+        // `deadlines` keeps what the bus reports (`refresh_deadlines`).
+        let mut bus = bus;
+        bus.owner_keeps_deadlines();
         let memory = Rc::new(memory);
         let mmio_callback_counts = Rc::new(RefCell::new(vec![0; n]));
         let register_access_histogram = access_histogram::new();
@@ -1088,6 +1100,7 @@ impl Board {
             mprofile: (0..n).map(|_| None).collect(),
             aprofile: (0..n).map(|_| None).collect(),
             armv7a: (0..n).map(|_| None).collect(),
+            send_events: (0..n).map(|_| None).collect(),
             armv7a_entries: vec![Default::default(); n],
             entry_points: (0..n).map(|_| Vec::new()).collect(),
             implementation_cluster: Default::default(),
@@ -1129,6 +1142,9 @@ impl Board {
             mappings: vec![],
             read_set: RefCell::new(None),
             watches: vec![],
+            watch_hooks: vec![],
+            watch_recorded: Default::default(),
+            watch_prune: Cell::new((0, 1 << 20)),
             entries: Default::default(),
             discovery_stub_contexts: vec![],
             translation_cache_size_bytes: 0,
@@ -1368,6 +1384,7 @@ impl Board {
         } = &mut *state;
         timeline.advance_unpowered(at)?;
         deadlines.fill(None);
+        bus.owner_cleared_deadlines();
         processor_deadlines.fill(None);
         bus.take_external_wakes();
         if let Some(domain) = domain {
@@ -2160,6 +2177,16 @@ impl Board {
         let mut completed_slice = None;
         let mut next_progress = 0;
         loop {
+            if self.watch_recorded.get() {
+                // Watch hooks change only while no processor is inside a slice.
+                let stopped = {
+                    let s = self.state.borrow();
+                    s.active_slice.is_none() && s.parallel.is_none()
+                };
+                if stopped {
+                    self.prune_watch_hooks()?;
+                }
+            }
             if let Some(observer) = &mut self.progress_observer {
                 let (instructions, now) = {
                     let s = self.state.borrow();
@@ -2527,6 +2554,12 @@ impl Board {
                 }));
             }
             let native_mprofile = mprofile_batches(&**cpu) && !threaded_mprofile;
+            {
+                let s = self.state.borrow();
+                if let Some(events) = &s.send_events[core] {
+                    events.allow(s.send_event_is_quiet());
+                }
+            }
             let mut result = if native_mprofile {
                 self.run_mprofile_batches(core, budget as u64)
             } else {
@@ -2579,21 +2612,16 @@ impl Board {
                 }
                 // The engine counts each run from zero: account the faulted run
                 // before resuming, and resume with what is left of the budget.
+                // Observers may have accounted part of the run already, so
+                // what is left follows the slice's accounted entries, not the
+                // part of the run accounted here.
                 {
                     let mut s = self.state.borrow_mut();
-                    let consumed = cpu
-                        .instruction_progress()
-                        .unwrap_or(0)
-                        .saturating_sub(s.accounted[core]);
                     s.sync(&**cpu, core)?;
                     s.accounted[core] = 0;
                     s.run_entries[core] = 0;
                     if !blocks {
-                        limit = if native_mprofile {
-                            budget.saturating_sub((s.instructions[core] - entered) as usize)
-                        } else {
-                            limit.saturating_sub(consumed as usize)
-                        };
+                        limit = budget.saturating_sub((s.instructions[core] - entered) as usize);
                         if limit == 0 {
                             result = Ok(fujimod_emulator_cpu::Exit::Stopped);
                             break;
@@ -2621,6 +2649,14 @@ impl Board {
             engine_guard.stop();
             engine_guard.set_instructions(cpu.instruction_progress().unwrap_or(0));
             let mut s = self.state.borrow_mut();
+            // SEVs the engine completed latched every event register; no
+            // processor waited for one, so none wakes.
+            if s.send_events[core]
+                .as_ref()
+                .is_some_and(|events| events.take())
+            {
+                s.hint(core, fujimod_emulator_cpu::Hint::SendEvent);
+            }
             s.active_slice = None;
             s.mprofile_loops.end_run();
             use fujimod_emulator_cpu::{ExecutionError, Fault};
@@ -2790,8 +2826,9 @@ impl Board {
             }
             (false, Some(hook)) => {
                 self.cpus[core].remove_hook(hook)?;
-                self.hooks
-                    .retain(|&(owner, other)| !(owner == core && other == hook));
+                observe::forget_hooks(&mut self.hooks, &mut self.watch_hooks, |owner, other| {
+                    owner == core && other == hook
+                });
                 self.store_hooks_on_demand[core] = Some(None);
             }
             _ => (),
@@ -2800,27 +2837,36 @@ impl Board {
     }
     /// The hook wiring a snapshot or keyframe binds to: the execution core's
     /// own hooks by owner, as constructed, then every hook another owner
-    /// installed (PC witnesses, write watches, discovery stubs) by identity.
+    /// installed (PC witnesses, write watches, discovery stubs) in
+    /// installation order, by identity. A PC witness hook is listed by owner,
+    /// since it is removed once it has recorded everything it covers.
     /// It does not change when the execution core installs or removes its own
     /// hooks between runs.
     pub(super) fn hook_wiring(&self) -> Vec<(usize, Option<HookId>)> {
-        let own = |core: usize, hook: HookId| {
-            self.barrier_hooks[core] == Some(hook)
-                || self.observer_hooks[core] == Some(hook)
-                || self.store_hooks[core] == Some(hook)
-                || self.store_hooks_on_demand[core] == Some(Some(hook))
-                || self.block_hooks[core].contains(&hook)
-        };
-        self.execution_hooks
+        let mut witnesses = self.watch_hooks.iter().peekable();
+        let mut wiring: Vec<_> = self
+            .execution_hooks
             .iter()
             .map(|&core| (core, None))
-            .chain(
-                self.hooks
-                    .iter()
-                    .filter(|&&(core, hook)| !own(core, hook))
-                    .map(|&(core, hook)| (core, Some(hook))),
-            )
-            .collect()
+            .collect();
+        for (index, &(core, hook)) in self.hooks.iter().enumerate() {
+            while let Some(witness) = witnesses.next_if(|w| w.position <= index) {
+                wiring.push((witness.core(&self.watches), None));
+            }
+            if !self.execution_core_owns(core, hook) {
+                wiring.push((core, Some(hook)));
+            }
+        }
+        wiring.extend(witnesses.map(|w| (w.core(&self.watches), None)));
+        wiring
+    }
+    /// Whether an entry of `hooks` is one of the execution core's own hooks.
+    fn execution_core_owns(&self, core: usize, hook: HookId) -> bool {
+        self.barrier_hooks[core] == Some(hook)
+            || self.observer_hooks[core] == Some(hook)
+            || self.store_hooks[core] == Some(hook)
+            || self.store_hooks_on_demand[core] == Some(Some(hook))
+            || self.block_hooks[core].contains(&hook)
     }
     /// Allow or forbid block execution of M-profile processors. Both ways run
     /// the same guest instructions and reach the same state. Block execution
@@ -2906,8 +2952,11 @@ impl Board {
             if wanted {
                 if let Some(hook) = self.observer_hooks[core].take() {
                     cpu.remove_hook(hook)?;
-                    self.hooks
-                        .retain(|&(owner, other)| !(owner == core && other == hook));
+                    observe::forget_hooks(
+                        &mut self.hooks,
+                        &mut self.watch_hooks,
+                        |owner, other| owner == core && other == hook,
+                    );
                 }
                 // The binding box stays at this address until Board drops its CPU hooks.
                 unsafe {
@@ -2956,8 +3005,11 @@ impl Board {
             } else {
                 for hook in std::mem::take(&mut self.block_hooks[core]) {
                     cpu.remove_hook(hook)?;
-                    self.hooks
-                        .retain(|&(owner, other)| !(owner == core && other == hook));
+                    observe::forget_hooks(
+                        &mut self.hooks,
+                        &mut self.watch_hooks,
+                        |owner, other| owner == core && other == hook,
+                    );
                 }
                 unsafe {
                     // Restore the page watches the store hook filters on.
@@ -3240,6 +3292,11 @@ impl Drop for Board {
         let _ = self.release_store_watch();
         // The board exclusively owns processors; bindings hold only Weak
         // handles. CPUs drop before their still-valid callback contexts.
+        for witness in std::mem::take(&mut self.watch_hooks) {
+            if let Some(hook) = witness.hook {
+                let _ = self.cpus[witness.core(&self.watches)].remove_hook(hook);
+            }
+        }
         for (core, hook) in self.hooks.drain(..) {
             let _ = self.cpus[core].remove_hook(hook);
         }
@@ -3480,6 +3537,9 @@ impl State {
                             // A failed condition retires the instruction unexecuted.
                             armv7a::Entry::Execute => set(cpu, Register::Pc, pc.wrapping_add(4))?,
                             armv7a::Entry::Completed => (),
+                            armv7a::Entry::DataAbort => {
+                                self.armv7a_entries[core].data_abort += 1;
+                            }
                             armv7a::Entry::Hint(hint) => self.hint(core, hint),
                         }
                     }
@@ -3843,6 +3903,15 @@ impl State {
             sum.checked_add(*n)
                 .ok_or_else(|| "board instruction count overflow".into())
         })
+    }
+    /// Whether an SEV now would only latch event registers: no processor
+    /// waits in WFE and no window shares events, so a run's SEVs may complete
+    /// in the engine and be latched when it returns.
+    fn send_event_is_quiet(&self) -> bool {
+        self.execution_policy == ExecutionPolicy::Exact
+            && self.parallel.is_none()
+            && self.window_events.is_none()
+            && !self.waiting_event.contains(&true)
     }
     fn hint(&mut self, core: usize, hint: fujimod_emulator_cpu::Hint) {
         use fujimod_emulator_cpu::Hint;
@@ -4774,6 +4843,17 @@ impl State {
             && let Some(result) = g.access(core, address, size, value)
         {
             let result = result?;
+            // Models that skip no-op line drives re-check them against the
+            // controller's new state, after the events due before the access.
+            if let Some(g) = &self.interrupts
+                && self
+                    .bus
+                    .interrupt_controller_accessed(self.timeline.now(), &|line| {
+                        g.gic.spi_drive_is_quiet(line as usize)
+                    })
+            {
+                self.refresh_deadlines()?;
+            }
             self.push_pins(cpus)?;
             self.tighten(&*cpus[core], core)?;
             return Ok(result);
@@ -5328,6 +5408,16 @@ impl Host for Services<'_> {
             .and_then(|g| g.gic.pulse_spi(line as usize));
         self.remember(r);
     }
+    fn irq_drive_is_quiet(&self, line: u32) -> bool {
+        // Deferred signals reach the controller later, in another state.
+        #[cfg(not(target_os = "emscripten"))]
+        if self.deferred_signals.is_some() {
+            return false;
+        }
+        self.interrupts
+            .as_ref()
+            .is_some_and(|g| g.gic.spi_drive_is_quiet(line as usize))
+    }
     fn raise_irq(&mut self, cpu: usize, line: u32) -> Result<(), String> {
         #[cfg(not(target_os = "emscripten"))]
         if self.defer_core_signal(cpu, parallel_bus::Effect::CorePulse(cpu, line)) {
@@ -5613,8 +5703,13 @@ unsafe fn before(pc: u64, _: u32, data: *mut c_void) {
         let st = &mut *s;
         if let Some(p) = &mut st.armv7a[b.core] {
             let entry = p.before(cpu, pc, now, &st.exclusive)?;
-            if let armv7a::Entry::Hint(hint) = entry {
-                st.hint(b.core, hint);
+            match entry {
+                armv7a::Entry::Hint(hint) => st.hint(b.core, hint),
+                armv7a::Entry::DataAbort => {
+                    st.armv7a_entries[b.core].data_abort += 1;
+                    return Ok(());
+                }
+                armv7a::Entry::Execute | armv7a::Entry::Completed => (),
             }
         }
         // The page just proven is mapped host memory: read the instruction
