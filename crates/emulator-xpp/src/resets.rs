@@ -36,8 +36,8 @@ use std::sync::{Arc, Mutex};
 
 /// Register window size in bytes.
 pub const WINDOW: u64 = 0x1000;
-const WORDS: [u64; 21] = [
-    0x08, 0x14, 0x1c, 0x20, 0x6c, 0x70, 0x88, 0x9c, 0x100, 0x10c, 0x110, 0x118, 0x11c, 0x200,
+const WORDS: [u64; 23] = [
+    0x08, 0x14, 0x1c, 0x20, 0x6c, 0x70, 0x88, 0x9c, 0xc4, 0xcc, 0x100, 0x10c, 0x110, 0x118, 0x11c, 0x200,
     0x204, 0x208, 0x218, 0x21c, 0x220, 0x224, 0x228,
 ];
 /// X-T2 4.41 (USB 3.0) start-up 0x157d41c also sets +0x11c bit 10 and drives a
@@ -393,6 +393,21 @@ mod tests {
         assert_eq!(line.count(), 1);
         assert_eq!(read(&mut gates, &mut h, BASE + 0x14), 0x400000);
         assert!(gates.sd_reset(3).is_err());
+    }
+
+    #[test]
+    fn af_readout_gate_c4_reads_back() {
+        let mut gates = Gates::new(BASE).unwrap();
+        let mut h = TestHost::new();
+        // 0x1566bc0 (AF readout gate): read, set bits 12 and 0, write; then clear both.
+        assert_eq!(read(&mut gates, &mut h, BASE + 0xc4), 0);
+        write(&mut gates, &mut h, BASE + 0xc4, 0x1001);
+        assert_eq!(read(&mut gates, &mut h, BASE + 0xc4), 0x1001);
+        write(&mut gates, &mut h, BASE + 0xc4, 0);
+        assert_eq!(read(&mut gates, &mut h, BASE + 0xc4), 0);
+        // 0x1566c00 writes +0xcc with a descriptor pointer.
+        write(&mut gates, &mut h, BASE + 0xcc, 0x1a20e80);
+        assert_eq!(read(&mut gates, &mut h, BASE + 0xcc), 0x1a20e80);
     }
 
     #[test]

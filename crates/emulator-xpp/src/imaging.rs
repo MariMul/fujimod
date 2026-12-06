@@ -28,19 +28,28 @@
 //!
 //! A sensor readout unit may be declared at one of the channel offsets
 //! +0x80/+0xc0/+0x180 (X-T20 2.11: unit 2 at +0xc0, section 5 driver
-//! 0xc34fcc/0xc35460, interrupt 98, handler 0xc32520). For a still the
-//! firmware programs +0x04..+0x14 (line count +0x08, destination +0x0c,
-//! line stride +0x10), the interrupt enable +0x1c bit 0 and starts it with
-//! bit 0 of +0x00. The unit finishes after the declared ticks: status +0x20
+//! 0xc34fcc/0xc35460, interrupt 98, handler 0xc32520). The firmware programs
+//! +0x04..+0x14, the interrupt enable +0x1c bit 0 and starts it with bit 0 of
+//! +0x00. `+0x04` and `+0x08` are packed 14-bit pairs written by `0xc334b8`:
+//! +0x04 = (x start << 16) | width and +0x08 = (y start << 16) | lines,
+//! followed by the destination +0x0c and line stride +0x10 (`0xc35460`). A
+//! still has x start 52, width 6144, y start 0, lines 4072 (destination
+//! 0x147da100, stride 0x3020 = 6160 samples); the AF scan has x start 1562,
+//! width 3072, y start 148, lines 755 (destination 0x06778c34, stride 0x3000
+//! = 6144 samples). The unit finishes after the declared ticks: status +0x20
 //! bit 0 sets (write 1 to clear) and, when enabled, the level interrupt is
 //! high until the status is cleared. Without a declared sensor frame no
 //! sensor data is written. With [`SENSOR_PROFILE`] the unit writes, on
-//! completion, the programmed line count of `stride / 2` little-endian u16
-//! samples per line at the programmed destination and stride (X-T20 2.11 shot:
-//! 4072 lines, stride 0x3020 = 6160 samples, 0x147da100): the virtual scene's
-//! first frame over the whole raster, linear sRGB through a declared X-Trans
-//! response. sRGB black reads [`BLACK`], white [`WHITE`]; no optical or
-//! spectral calibration is claimed. The tile phase at the buffer origin is
+//! completion, little-endian u16 samples from the declared frame at the
+//! programmed destination and stride: a still (y start 0) keeps the
+//! established full `stride / 2` samples per line from the raster origin, so
+//! existing still output is byte-identical, while a non-zero y start writes
+//! the decoded `width` x `lines` window from the full raster (X-T20 2.11
+//! shot: 4072 lines, stride 0x3020 = 6160 samples, 0x147da100): the virtual
+//! scene's first frame over the whole raster, linear sRGB through a declared
+//! X-Trans response. sRGB black reads [`BLACK`], white [`WHITE`]; no optical
+//! or spectral calibration is claimed. The tile phase at the buffer origin is
+//! relative to the full raster.
 //! A caller may supply a host RGB image ([`Control::with_sensor_image`]):
 //! the read-out then writes that image, scaled to the whole raster
 //! bilinearly, through the same response and tile phase in place of
