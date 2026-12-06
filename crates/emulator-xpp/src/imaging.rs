@@ -83,9 +83,12 @@ const MAX_LOGGED_FRAMES: usize = 1024;
 const READOUT_ENABLE: u64 = 0x1c;
 const READOUT_STATUS: u64 = 0x20;
 const READOUT_DONE: u32 = 1;
+const READOUT_GEOMETRY: u64 = 0x04;
 const READOUT_LINES: u64 = 0x08;
 const READOUT_DESTINATION: u64 = 0x0c;
 const READOUT_STRIDE: u64 = 0x10;
+/// Declared full-raster height of the X-T20 2.11 sensor scene (the still read-out height).
+const RASTER_HEIGHT: u64 = 4072;
 
 /// Declared sensor response of a readout unit (see the module notes).
 pub const SENSOR_PROFILE: &str = "xpp-declared-virtual-scene-linear-srgb-xtrans-u16-v1";
@@ -242,7 +245,7 @@ impl Control {
             let geometry = ReadoutGeometry {
                 destination: word(READOUT_DESTINATION),
                 stride: word(READOUT_STRIDE),
-                lines: word(READOUT_LINES),
+                lines: word(READOUT_LINES) & 0x3fff,
             };
             *port.lock().unwrap() = geometry;
         }
@@ -300,19 +303,29 @@ impl Control {
         });
     }
     /// Lines of the declared sensor frame into the programmed buffer.
+    ///
+    /// `+0x04` and `+0x08` are two packed 14-bit pairs, as the firmware writes
+    /// them at `0xc334b8`:
+    ///   `+0x04` = (x start << 16) | width
+    ///   `+0x08` = (y start << 16) | lines
+    /// A still read-out has y start 0 (its x start is the active-area offset);
+    /// the established still output writes the full stride from the raster
+    /// origin, so a decoded y start of 0 keeps that byte-identical path. A
+    /// non-zero y start is a cropped window (the AF scan, X-T20 2.11:
+    /// x 1562, width 3072, y 148, lines 755) and is written sample by sample
+    /// at the destination with the source window taken from the full raster.
     fn write_frame(&self, cx: &mut Cx<'_>, r: Readout) {
-        let lines = u64::from(self.word(r.offset + READOUT_LINES));
+        let geometry = u64::from(self.word(r.offset + READOUT_GEOMETRY));
+        let lines_field = u64::from(self.word(r.offset + READOUT_LINES));
         let stride = u64::from(self.word(r.offset + READOUT_STRIDE));
         let destination = u64::from(self.word(r.offset + READOUT_DESTINATION));
+        let x_start = (geometry >> 16) & 0x3fff;
+        let width = geometry & 0x3fff;
+        let y_start = (lines_field >> 16) & 0x3fff;
+        let lines = lines_field & 0x3fff;
         if !(6..=8192).contains(&lines) || !(12..=0x8000).contains(&stride) || stride & 1 != 0 {
             return cx.fail("Unsupported sensor readout geometry");
         }
-        let width = stride / 2;
-        let scene = fujimod_virtual_scene::Scene {
-            width,
-            height: lines,
-            frame: 0,
-        };
         let response: Vec<u16> = (0..=255u8)
             .map(|v| {
                 let srgb = f64::from(v) / 255.;
@@ -324,6 +337,45 @@ impl Control {
                 BLACK + (linear * f64::from(WHITE - BLACK)).round() as u16
             })
             .collect();
+        if geometry != 0 && y_start != 0 {
+            // Cropped window: source (x_start, y_start) of the full raster.
+            if width == 0 || width > stride / 2 || x_start + width > stride / 2
+                || y_start + lines > RASTER_HEIGHT {
+                return cx.fail("Unsupported sensor readout geometry");
+            }
+            let full_width = stride / 2;
+            let scene = fujimod_virtual_scene::Scene {
+                width: full_width,
+                height: RASTER_HEIGHT,
+                frame: 0,
+            };
+            let mut line = vec![0; (width * 2) as usize];
+            for y in 0..lines {
+                let source_y = y_start + y;
+                let sites = &XTRANS[((source_y + TILE_PHASE.0) % 6) as usize];
+                for (x, sample) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let source_x = x_start + x as u64;
+                    let color = sites[((source_x + TILE_PHASE.1) % 6) as usize] as usize;
+                    let rgb = match &self.sensor_image {
+                        Some((w, h, image)) => bilinear(
+                            image, *w, *h, source_x, source_y, full_width, RASTER_HEIGHT,
+                        ),
+                        None => fujimod_virtual_scene::rgb(scene, source_x, source_y),
+                    };
+                    sample.copy_from_slice(&response[usize::from(rgb[color])].to_le_bytes());
+                }
+                if cx.ram_write(destination + y * stride, &line).is_err() {
+                    return cx.fail("Sensor readout buffer outside RAM");
+                }
+            }
+            return;
+        }
+        let width = stride / 2;
+        let scene = fujimod_virtual_scene::Scene {
+            width,
+            height: lines,
+            frame: 0,
+        };
         let mut line = vec![0; stride as usize];
         for y in 0..lines {
             let sites = &XTRANS[((y + TILE_PHASE.0) % 6) as usize];
@@ -942,5 +994,63 @@ mod tests {
             row,
             [BLACK, BLACK, BLACK, WHITE, BLACK, BLACK, WHITE, BLACK]
         );
+    }
+
+    #[test]
+    fn a_windowed_readout_writes_the_decoded_window() {
+        let readout = Readout {
+            offset: 0xc0,
+            irq: 98,
+            ticks: 10,
+            frame_period: None,
+        };
+        let make = || {
+            Control::new(BASE)
+                .unwrap()
+                .with_readout(readout)
+                .unwrap()
+                .with_sensor_frame(SENSOR_PROFILE)
+                .unwrap()
+        };
+        let mut control = make();
+        let mut h = TestHost::new();
+        let unit = BASE + 0xc0;
+        // Window x=2, width=4, y=1, lines=6, stride 16 bytes at 0x1000.
+        write(&mut control, &mut h, unit + 0x04, (2 << 16) | 4);
+        write(&mut control, &mut h, unit + 0x08, (1 << 16) | 6);
+        write(&mut control, &mut h, unit + 0x0c, 0x1000);
+        write(&mut control, &mut h, unit + 0x10, 16);
+        write(&mut control, &mut h, unit, 1);
+        advance(&mut control, &mut h, 10);
+
+        // Reference window x=0, width=8, y=1, lines=6, stride 16 at 0x2000.
+        let mut reference = make();
+        write(&mut reference, &mut h, unit + 0x04, 8);
+        write(&mut reference, &mut h, unit + 0x08, (1 << 16) | 6);
+        write(&mut reference, &mut h, unit + 0x0c, 0x2000);
+        write(&mut reference, &mut h, unit + 0x10, 16);
+        write(&mut reference, &mut h, unit, 1);
+        advance(&mut reference, &mut h, 20);
+
+        let sample = |base: usize, y: usize, x: usize| {
+            u16::from_le_bytes([
+                h.ram[base + 16 * y + 2 * x],
+                h.ram[base + 16 * y + 2 * x + 1],
+            ])
+        };
+        // The window's line y is full-raster line y+1, column x+2.
+        for y in 0..5 {
+            for x in 0..4 {
+                assert_eq!(
+                    sample(0x1000, y, x),
+                    sample(0x2000, y, x + 2),
+                    "window sample ({y}, {x})"
+                );
+            }
+            for x in 4..8 {
+                assert_eq!(sample(0x1000, y, x), 0, "untouched margin ({y}, {x})");
+            }
+        }
+        assert_eq!(h.ram[0x1000 + 16 * 6], 0);
     }
 }
