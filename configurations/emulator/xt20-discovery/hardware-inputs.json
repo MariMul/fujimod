@@ -512,12 +512,27 @@
       "basis": "Declared approximation, not measured. X-T20 2.11 develops the read-out on 0xfff98000 (step marker 0x6023320: source +0x08 and stride +0x0c, size +0x14, mode +0x18, destination +0x1c and stride +0x20) and scales the picture on 0xfffc3000 (step marker 0x6023330: sizes +0x08/+0x10/+0x14, steps +0x18/+0x1c, source +0xc0/+0xc4, destination +0xc8/+0xcc, format +0x100). The first resizer job writes the packed 4:2:2 picture that the JPEG encoder reads at 0x80000000. The development source starts 16 lines into the read-out buffer, at X-Trans site (2, 2). The stock uncompressed playback job starts 24 rows above RAF mosaic row zero, so its X-Trans phase is (0, 0). The two origins use the same developer format and stride; the declared model distinguishes the sensor input through the readout port geometry. The color is that of the color unit 0xfff47000, whose words a PROVIA and a Velvia shot program differently: the encodings of the X70 film stage at the X70 offset minus 0x100, with the curve widths of +0xa58 (inferred from the curve's slope joints). White balance is relative: the scene renders neutral at the reference gains, the AUTO white balance this body's firmware programs (+0x100/+0x104) for the declared zone statistics, and other programmed gains act by their ratio to it. A second, still-only tone stage is programmed at 0xfffac000: its description set 0xf79168 writes registers 0xfffac100..0xfffac2cc from a compact RAM block (offsets +0x00..+0x10c), with the 3x3 matrix at +0x204 and three 15-word tone slots at +0x21c/+0x258/+0x294. Measured in an emulated still, a film change moves the matrix (0xfffac204..0x218) and the three slots (0xfffac21c..0x2cc); the slots hold the same words as the color unit's 0x400/0x43c/0x478 copies. The unit's page block (description set 0xf73884) carries a copy of the brightness table at 0xfffac008..0x02c and of the white-balance gains at 0xfffac064/0x68 (the same ratios as the color unit's +0x100/+0x104, scaled and clamped, so the color copy stays the white-balance source). The still block has no width, chroma or luma-band words: those stages stay the color unit's."
     },
     "flash_calibration": {
-      "basis": "Synthetic, not camera values. Segment 5 copies the factory calibration blocks at flash 0x3320000 and 0x3340000 to RAM 0x2e08000 and 0x2e28000. The store reader 0xcd7488 reaches them as offsets 0x1a0000 and 0x1c0000 from the store base 0x2c68000 (pointer 0xffb164). Past the installed update the flash reads erased, and erased values stop still development.",
+      "basis": "Synthetic, not camera values, except where noted. Segment 5 copies the factory calibration blocks at flash 0x3320000 and 0x3340000 to RAM 0x2e08000 and 0x2e28000. The store reader 0xcd7488 reaches them as offsets 0x1a0000 and 0x1c0000 from the store base 0x2c68000 (pointer 0xffb164). Past the installed update the flash reads erased, and erased values stop still development. Because lens.registration.regions must be 64 KiB aligned and 0x3323a4c already sits inside block 0x3320000, the three sparse phase-AF gate bytes inside 0x1a0000 are also placed here.",
       "records": [
         {
           "flash": 53623372,
           "data": "00000000",
           "basis": "Lens correction enables, all clear. 0x160c730 enables the resizer's correction table from bit n of store offset 0x1a3a4c. With erased bits the first resizer job takes erased coefficients, its set-up 0xc6cccc refuses them (-30), and the main picture at 0x80000000 is never written."
+        },
+        {
+          "flash": 53626720,
+          "data": "00",
+          "basis": "Phase-AF aperture-index override flag disabled at store offset 0x1a4760 (observed 0x00 in camera 25 mm f/1.7 lens cache config_cache.bin; read by 0xd0f348/0xd0f514 -> 0x183cea8)."
+        },
+        {
+          "flash": 53627057,
+          "data": "00",
+          "basis": "Focus-position phase-AF cutoff enable disabled at store offset 0x1a48b1 (observed 0x00 in camera 25 mm f/1.7 lens cache config_cache.bin; read by 0x16f6ad4 in phase gate 0x16f68fc). With erased 0xff this check runs against erased 0x1a4999 (-1) and fails with state 3."
+        },
+        {
+          "flash": 53627088,
+          "data": "00",
+          "basis": "Lens minimum phase-AF F-number * 10 at zoom 0 at store offset 0x1a48d0 (observed 0x00 in camera 25 mm f/1.7 lens cache config_cache.bin; 0x1a48d1 stays erased 0xff so the body cap cfg[0x100c7/0x100cf] * 10 = 850 = f/8.5 applies; read by 0x183cf54/0x183d26c). With erased 0xff (f/25.5) 0x183cf54 refuses phase AF with state 3. Setting 0x1a4760/0x1a48b1/0x1a48d0 = 0 makes stock AF-S and AF-C enter hybrid phase AF unforced through 0x16f8210/0x16f68fc and reach the unmodeled engine at 0xfffe0010."
         },
         {
           "flash": 53788672,
