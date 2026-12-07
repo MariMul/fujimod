@@ -412,9 +412,9 @@ struct State {
     status: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     jobs: u64,
-    /// A pulse job's line is high and drops at `due`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    release: bool,
+    /// A pulse job's line is high and drops at `release_due`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_due: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     movie_frames: u64,
     /// Audio converter jobs converted, and conversion jobs left unconverted
@@ -428,9 +428,6 @@ const BUFFER: u64 = 0xc0;
 const WIDTH: u64 = 0xc4;
 fn is_zero(n: &u64) -> bool {
     *n == 0
-}
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
@@ -1326,13 +1323,9 @@ impl Device for Block {
     }
     fn advance(&mut self, cx: &mut Cx<'_>) {
         if let Some(job) = self.job {
-            if self.state.release {
-                if self.state.due.is_some_and(|at| at <= cx.now()) {
-                    self.state.release = false;
-                    self.state.due = None;
-                    cx.set_irq(job.irq, false);
-                }
-                return;
+            if self.state.release_due.is_some_and(|at| at <= cx.now()) {
+                self.state.release_due = None;
+                cx.set_irq(job.irq, false);
             }
             if self.state.due.is_some_and(|at| at <= cx.now()) {
                 self.state.due = None;
@@ -1358,9 +1351,8 @@ impl Device for Block {
                     // Pulse job: the start bit clears and the edge line rises.
                     self.clear_start(job.start);
                     cx.set_irq(job.irq, true);
-                    self.state.release = true;
-                    self.state.due = cx.now().checked_add(PULSE_TICKS);
-                    if self.state.due.is_none() {
+                    self.state.release_due = cx.now().checked_add(PULSE_TICKS);
+                    if self.state.release_due.is_none() {
                         cx.fail("Register block job release deadline overflow");
                     }
                     return;
@@ -1387,7 +1379,10 @@ impl Device for Block {
         }
     }
     fn next_deadline(&self, _now: u64) -> Option<u64> {
-        self.state.due
+        match (self.state.due, self.state.release_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn save(&self) -> Value {
         serde_json::to_value(&self.state).unwrap_or(Value::Null)
@@ -1445,11 +1440,10 @@ impl Block {
             .words
             .iter()
             .any(|(o, v)| o & 3 != 0 || *o >= self.size || *v == 0)
-            || state.release
-                && (state.due.is_none()
-                    || !self
-                        .job
-                        .is_some_and(|j| j.status.is_none() && j.stop.is_none()))
+            || state.release_due.is_some()
+                && !self
+                    .job
+                    .is_some_and(|j| j.status.is_none() && j.stop.is_none())
             || self.frames.is_some() && started != state.due.is_some()
             || self.frames.is_none() && self.job.is_none() && state.due.is_some()
             || self.job.is_none() && (state.status != 0 || state.jobs != 0)
@@ -2173,6 +2167,77 @@ mod tests {
             engine.advance(&mut cx);
         }
         assert_eq!(h.irqs.last(), Some(&(145, false)));
+    }
+
+    #[test]
+    fn a_pulse_job_started_during_the_previous_irq_hold_still_completes() {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        const ENGINE: u64 = 0xfffe0000;
+        let mut engine = Block::new(ENGINE, 0x20, vec![(0, 1 << 16)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (0, 1),
+                status: None,
+                stop: None,
+                irq: 145,
+                ticks: 2000,
+            })
+            .unwrap();
+        let mut h = RecordingHost::default();
+        fn access(engine: &mut Block, h: &mut RecordingHost, address: u64, value: u32) {
+            let mut cx = Cx::new(h, 0, 0, 0);
+            engine.write(&mut cx, address, 4, value.into());
+            assert_eq!(cx.refusal(), None);
+        }
+        fn word(engine: &mut Block, h: &mut RecordingHost, address: u64) -> u64 {
+            engine.read(&mut Cx::new(h, 0, 0, 0), address, 4)
+        }
+        // Start job A at tick 0; completes at tick 2000 and holds IRQ until 2000 + PULSE_TICKS.
+        access(&mut engine, &mut h, ENGINE, 1 << 16 | 1);
+        h.now = 2000;
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            engine.advance(&mut cx);
+        }
+        assert_eq!(h.irqs, vec![(145, true)]);
+        assert_eq!(engine.next_deadline(2000), Some(2000 + PULSE_TICKS));
+        // Start job B at tick 2001, while job A's IRQ hold is still active.
+        h.now = 2001;
+        access(&mut engine, &mut h, ENGINE, 1 << 16 | 1);
+        assert_eq!(word(&mut engine, &mut h, ENGINE), 1 << 16 | 1);
+        assert_eq!(engine.next_deadline(2001), Some(2000 + PULSE_TICKS));
+        // Checkpoint with both release_due and job B's due active.
+        let saved = engine.checkpoint().unwrap();
+        // IRQ hold ends at 2000 + PULSE_TICKS, leaving job B's deadline at 4001 intact.
+        h.now = 2000 + PULSE_TICKS;
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            engine.advance(&mut cx);
+        }
+        assert_eq!(h.irqs, vec![(145, true), (145, false)]);
+        assert_eq!(engine.next_deadline(2000 + PULSE_TICKS), Some(4001));
+        // Job B completes at tick 4001 and raises IRQ 145 again.
+        h.now = 4001;
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            engine.advance(&mut cx);
+            assert_eq!(engine.read(&mut cx, ENGINE, 4), 1 << 16);
+        }
+        assert_eq!(h.irqs, vec![(145, true), (145, false), (145, true)]);
+        assert_eq!(engine.next_deadline(4001), Some(4001 + PULSE_TICKS));
+        h.now = 4001 + PULSE_TICKS;
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            engine.advance(&mut cx);
+        }
+        assert_eq!(
+            h.irqs,
+            vec![(145, true), (145, false), (145, true), (145, false)]
+        );
+        assert_eq!(engine.next_deadline(4001 + PULSE_TICKS), None);
+        // Restoring the mid-overlap checkpoint preserves both deadlines.
+        engine.restore_checkpoint(&saved).unwrap();
+        assert_eq!(engine.next_deadline(2001), Some(2000 + PULSE_TICKS));
     }
 
     #[test]
