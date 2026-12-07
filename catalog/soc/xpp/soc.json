@@ -481,6 +481,13 @@
       "size": 4096,
       "kind": "imaging-controller",
       "clock_id": null
+    },
+    {
+      "id": "image-engine-fffe0000",
+      "base": 4294836224,
+      "size": 4096,
+      "kind": "imaging-controller",
+      "clock_id": null
     }
   ],
   "interrupts": [],

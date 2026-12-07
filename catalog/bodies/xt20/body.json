@@ -122,6 +122,25 @@
                 }
               ],
               "basis": "Playback display engine of X-T20 2.11 at 0xfffd5000. 0xc542d8 configures it and registers 0xc5421c for source 0x43 (descriptor row 0xed4a44, GIC line 0x8f = 143) with data 0x109f9b4. +0x000 bit 31 is ready and bit 0 starts a scanout; +0x008/+0x00c are the luma/chroma bases, +0x010 width, +0x014 pitch and +0x018 height in bits 16..31 (the stock path writes 1920, 1920 and 0x04400080 for a 1920x1088 frame). Completion status is +0x060 (bits 8/4/0), the mirror is +0x064, and +0x068 is final control; the handler reads +0x060, writes +0x064 and calls the queued callback, which posts 0x12c2. The 3-slot queue at 0x109f9b4 is guest RAM: byte +4 initialized, byte +5 running, word +0x0c slot count 3 and word +0x10 pending; 0xc54708/0xc54784 and the descriptor slots are guest writes, not modeled here. The job is one declared 100000-tick completion per start with status +0x064 bit 0 on IRQ 143; the real latency is not measured."
+            },
+            {
+              "base": 4294836224,
+              "size": 32,
+              "idle_bits": [
+                {
+                  "offset": 0,
+                  "mask": 65536
+                }
+              ],
+              "job": {
+                "start": {
+                  "offset": 0,
+                  "mask": 1
+                },
+                "irq_route": 145,
+                "ticks": 20000
+              },
+              "basis": "Image-processing engine register block at 0xfffe0000 of the X-Processor Pro. The driver writes a command-list pointer to +0x10, two parameter pointers to +0x14/+0x18 and a per-job descriptor pointer to +0x1c, waits for +0x00 bit 16 (ready) and starts one job with bit 0. Completion clears bit 0 and raises interrupt 145; the stop path sets bit 4 of the reset/gate word 0xfff0a0c4 and polls bit 0 back to zero. The ready bit stays set. The command list is not decoded and no data moves: the model finishes the job after the declared ticks and writes nothing to guest memory, because the job and parameter registers name only input descriptors and the output block table is not part of the hardware interface. A status-less job holds its interrupt line for a short declared pulse so a level-configured controller samples it."
             }
           ],
           "h264_encoder": {

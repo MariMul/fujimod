@@ -12,6 +12,10 @@
 //! high again before it programs the DWC3. What those bits gate is not
 //! modeled.
 //!
+//! +0x24 bit 12 and +0x2c4 bit 5 are two more clock gates of the image engine
+//! driver: its interrupt handler raises both around the completion callback and
+//! clears them again. They are plain read-modify-write words.
+//!
 //! +0x200..+0x228 are PCIe PHY words. The X-T2 4.41 storage driver start-up
 //! 0x97c1e0 (and its copy linked 0x100000 higher) sets +0x218 bits 22 and 0,
 //! writes tuning fields from configuration bytes to +0x21c..+0x224, then
@@ -36,9 +40,9 @@ use std::sync::{Arc, Mutex};
 
 /// Register window size in bytes.
 pub const WINDOW: u64 = 0x1000;
-const WORDS: [u64; 23] = [
-    0x08, 0x14, 0x1c, 0x20, 0x6c, 0x70, 0x88, 0x9c, 0xc4, 0xcc, 0x100, 0x10c, 0x110, 0x118, 0x11c, 0x200,
-    0x204, 0x208, 0x218, 0x21c, 0x220, 0x224, 0x228,
+const WORDS: [u64; 25] = [
+    0x08, 0x14, 0x1c, 0x20, 0x24, 0x6c, 0x70, 0x88, 0x9c, 0xc4, 0xcc, 0x100, 0x10c, 0x110,
+    0x118, 0x11c, 0x200, 0x204, 0x208, 0x218, 0x21c, 0x220, 0x224, 0x228, 0x2c4,
 ];
 /// X-T2 4.41 (USB 3.0) start-up 0x157d41c also sets +0x11c bit 10 and drives a
 /// request/acknowledge PHY register port: +0x110 bits 25:10 carry a 16-bit
@@ -408,6 +412,21 @@ mod tests {
         // 0x1566c00 writes +0xcc with a descriptor pointer.
         write(&mut gates, &mut h, BASE + 0xcc, 0x1a20e80);
         assert_eq!(read(&mut gates, &mut h, BASE + 0xcc), 0x1a20e80);
+    }
+
+    #[test]
+    fn image_engine_clock_gate_words_read_back() {
+        let mut gates = Gates::new(BASE).unwrap();
+        let mut h = TestHost::new();
+        // The engine's interrupt handler sets +0x24 bit 12 and +0x2c4 bit 5 by
+        // read-modify-write and clears them again.
+        for (offset, mask) in [(0x24u64, 1u32 << 12), (0x2c4u64, 1u32 << 5)] {
+            write(&mut gates, &mut h, BASE + offset, 0x40);
+            write(&mut gates, &mut h, BASE + offset, 0x40 | mask);
+            assert_eq!(read(&mut gates, &mut h, BASE + offset), u64::from(0x40 | mask));
+            write(&mut gates, &mut h, BASE + offset, 0x40);
+            assert_eq!(read(&mut gates, &mut h, BASE + offset), 0x40);
+        }
     }
 
     #[test]

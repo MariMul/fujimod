@@ -45,7 +45,10 @@
 //! again and its edge line pulses once, with nothing to acknowledge (XP4
 //! X-T3 5.11 0xfffa8000: 0x1091630 sets +0x04 bit 0 and returns, GIC 144's
 //! handler 0x1090e24 reads no register; 0x1091150 instead polls bit 0 back
-//! to 0). What a job computes is not modeled.
+//! to 0). The line of a pulse job stays high for one tick and then drops, so
+//! that a level-configured interrupt controller samples the pulse between two
+//! board steps instead of only inside the completion event. What a job
+//! computes is not modeled.
 //!
 //! A block may declare [`Command`]s: writing exactly a command's value to its
 //! word sets the declared field of a status word, which otherwise reads back
@@ -194,6 +197,11 @@ pub struct MovieOutput {
 pub const MOVIE_OUTPUT_BASE: u64 = 0xfffd_5000;
 /// Host output index of the movie display, separate from the panel OSD output.
 pub const MOVIE_OUTPUT: usize = 1;
+/// Ticks a status-less job's interrupt line stays high after it finishes. The
+/// completion pulse must outlast one board step so that a level-configured
+/// controller samples it between steps; the width is a model choice, not a
+/// measured hardware latency.
+const PULSE_TICKS: u64 = 1000;
 const MOVIE_LUMA: u64 = 0x008;
 const MOVIE_CHROMA: u64 = 0x00c;
 const MOVIE_WIDTH: u64 = 0x010;
@@ -365,6 +373,9 @@ struct State {
     status: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     jobs: u64,
+    /// A pulse job's line is high and drops at `due`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    release: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     movie_frames: u64,
     /// Audio converter jobs converted, and conversion jobs left unconverted
@@ -378,6 +389,9 @@ const BUFFER: u64 = 0xc0;
 const WIDTH: u64 = 0xc4;
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
@@ -1226,6 +1240,14 @@ impl Device for Block {
     }
     fn advance(&mut self, cx: &mut Cx<'_>) {
         if let Some(job) = self.job {
+            if self.state.release {
+                if self.state.due.is_some_and(|at| at <= cx.now()) {
+                    self.state.release = false;
+                    self.state.due = None;
+                    cx.set_irq(job.irq, false);
+                }
+                return;
+            }
             if self.state.due.is_some_and(|at| at <= cx.now()) {
                 self.state.due = None;
                 if let Some(Work::Audio) = self.work {
@@ -1247,10 +1269,14 @@ impl Device for Block {
                 }
                 self.state.jobs += 1;
                 if job.status.is_none() && job.stop.is_none() {
-                    // Pulse job: the start bit clears, the edge line pulses.
+                    // Pulse job: the start bit clears and the edge line rises.
                     self.clear_start(job.start);
                     cx.set_irq(job.irq, true);
-                    cx.set_irq(job.irq, false);
+                    self.state.release = true;
+                    self.state.due = cx.now().checked_add(PULSE_TICKS);
+                    if self.state.due.is_none() {
+                        cx.fail("Register block job release deadline overflow");
+                    }
                     return;
                 }
                 self.state.status |= job.status.map_or(1, |(_, mask)| mask);
@@ -1333,6 +1359,11 @@ impl Block {
             .words
             .iter()
             .any(|(o, v)| o & 3 != 0 || *o >= self.size || *v == 0)
+            || state.release
+                && (state.due.is_none()
+                    || !self
+                        .job
+                        .is_some_and(|j| j.status.is_none() && j.stop.is_none()))
             || self.frames.is_some() && started != state.due.is_some()
             || self.frames.is_none() && self.job.is_none() && state.due.is_some()
             || self.job.is_none() && (state.status != 0 || state.jobs != 0)
@@ -1992,6 +2023,73 @@ mod tests {
     }
 
     #[test]
+    fn a_status_less_job_holds_its_level_line_for_its_declared_pulse() {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        // The image engine at 0xfffe0000: +0x00 bit 16 ready, bit 0 start and
+        // busy; the block owns no status word, so completion clears bit 0 and
+        // raises interrupt 145 for the declared pulse.
+        const ENGINE: u64 = 0xfffe0000;
+        let mut engine = Block::new(ENGINE, 0x20, vec![(0, 1 << 16)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (0, 1),
+                status: None,
+                stop: None,
+                irq: 145,
+                ticks: 10,
+            })
+            .unwrap();
+        let mut h = RecordingHost {
+            ram: vec![0; 0x1000],
+            ..Default::default()
+        };
+        fn access(engine: &mut Block, h: &mut RecordingHost, address: u64, value: u32) {
+            let mut cx = Cx::new(h, 0, 0, 0);
+            engine.write(&mut cx, address, 4, value.into());
+            assert_eq!(cx.refusal(), None);
+        }
+        fn word(engine: &mut Block, h: &mut RecordingHost, address: u64) -> u64 {
+            engine.read(&mut Cx::new(h, 0, 0, 0), address, 4)
+        }
+        assert_eq!(word(&mut engine, &mut h, ENGINE), 1 << 16);
+        // The four stored words read back their last write.
+        access(&mut engine, &mut h, ENGINE + 0x10, 0x1234_5678);
+        access(&mut engine, &mut h, ENGINE + 0x14, 0x2345_6789);
+        access(&mut engine, &mut h, ENGINE + 0x18, 0x2345_6789);
+        access(&mut engine, &mut h, ENGINE + 0x1c, 0x3456_789a);
+        assert_eq!(word(&mut engine, &mut h, ENGINE + 0x1c), 0x3456_789a);
+        // Writing zero clears the busy bit and keeps the ready bit.
+        access(&mut engine, &mut h, ENGINE, 0);
+        assert_eq!(word(&mut engine, &mut h, ENGINE), 1 << 16);
+        access(&mut engine, &mut h, ENGINE, 1 << 16 | 1);
+        assert_eq!(engine.next_deadline(0), Some(10));
+        h.now = 10;
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            engine.advance(&mut cx);
+            assert_eq!(engine.read(&mut cx, ENGINE, 4), 1 << 16);
+        }
+        assert_eq!(h.irqs, vec![(145, true)]);
+        assert_eq!(engine.next_deadline(10), Some(10 + PULSE_TICKS));
+        // A checkpoint inside the hold restores the pending release.
+        let saved = engine.checkpoint().unwrap();
+        h.now = 10 + PULSE_TICKS;
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            engine.advance(&mut cx);
+        }
+        assert_eq!(h.irqs, vec![(145, true), (145, false)]);
+        assert_eq!(engine.next_deadline(10 + PULSE_TICKS), None);
+        engine.restore_checkpoint(&saved).unwrap();
+        assert_eq!(engine.next_deadline(10 + PULSE_TICKS), Some(10 + PULSE_TICKS));
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            engine.advance(&mut cx);
+        }
+        assert_eq!(h.irqs.last(), Some(&(145, false)));
+    }
+
+    #[test]
     fn an_in_place_raw_output_job_preserves_the_sensor_mosaic() {
         use fujimod_emulator_devices::test_host::advance;
 
@@ -2386,7 +2484,10 @@ mod tests {
         assert_eq!(read(&mut engine, &mut h, ENGINE), 1);
         assert_eq!(engine.state.jobs, 1);
         assert_eq!(engine.state.status, 0);
-        assert_eq!(engine.next_deadline(10), None);
+        // The edge line is held for the declared pulse, then drops.
+        assert_eq!(engine.next_deadline(10), Some(10 + PULSE_TICKS));
+        advance(&mut engine, &mut h, 10 + PULSE_TICKS);
+        assert_eq!(engine.next_deadline(10 + PULSE_TICKS), None);
     }
 
     #[test]
@@ -2437,6 +2538,8 @@ mod tests {
         }
         advance(&mut converter, &mut h, 10);
         assert!(h.ram[0x4000..0x4080].iter().all(|&b| b == 0));
+        // The table load's edge line drops after the declared pulse.
+        advance(&mut converter, &mut h, 10 + PULSE_TICKS);
         // 0x1091220 then 0x1091630, the first job of a movie playback (two
         // lines instead of 90).
         let start = |e: &mut Block, h: &mut TestHost, lines: u32| {
@@ -2462,11 +2565,11 @@ mod tests {
         };
         // Without the work, the job only pulses its interrupt.
         start(&mut plain, &mut h, 2);
-        advance(&mut plain, &mut h, 30);
+        start(&mut converter, &mut h, 2);
+        advance(&mut plain, &mut h, 10 + PULSE_TICKS + 40);
         assert!(h.ram[0x4000..0x4080].iter().all(|&b| b == 0));
         assert_eq!(plain.state.jobs, 1);
-        start(&mut converter, &mut h, 2);
-        advance(&mut converter, &mut h, 50);
+        advance(&mut converter, &mut h, 10 + PULSE_TICKS + 40);
         let slot =
             |h: &TestHost, at: usize| u32::from_le_bytes(h.ram[at..at + 4].try_into().unwrap());
         for n in 0..16u32 {
@@ -2484,8 +2587,10 @@ mod tests {
         );
         // Lines that do not match: left alone and counted.
         h.ram[0x4000..0x4080].fill(0);
+        // The first job's edge line drops after the declared pulse.
+        advance(&mut converter, &mut h, 10 + 2 * PULSE_TICKS + 40);
         start(&mut converter, &mut h, 3);
-        advance(&mut converter, &mut h, 70);
+        advance(&mut converter, &mut h, 10 + 2 * PULSE_TICKS + 60);
         assert!(h.ram[0x4000..0x4080].iter().all(|&b| b == 0));
         assert_eq!(
             (
