@@ -19,7 +19,7 @@ use fujimod_emulator_ip::jpeg;
 use fujimod_emulator_ip_arm::{gicv2, pl330};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 
 /// The X-Processor Pro audio interface's DMA window. Its samples read silent
 /// until a codec is modeled; the words follow the register block at the same
@@ -379,6 +379,9 @@ pub enum Model {
         release_ticks: u64,
         drive_ticks: u64,
         poll_ticks: u64,
+        /// Opt-in optical element and its coupling to the phase curves.
+        #[serde(default)]
+        focus: Option<lens::FocusConfig>,
     },
     /// LZ decompressor (no OSD plane codec, as on the XP4 board).
     Decompressor {
@@ -639,6 +642,16 @@ pub fn build(
             _ => None,
         })
         .transpose()?;
+    // The coupled AF twin: the lens owns it, the line-group scheduler reads
+    // its phase shift. Inert unless a run configuration or the host enables
+    // it, so stock runs keep their curve bytes.
+    let focus = spec.nodes.iter().find_map(|n| match &n.model {
+        Model::Lens { focus, .. } => focus.as_ref(),
+        _ => None,
+    });
+    let af_twin = Arc::new(Mutex::new(
+        focus.map(|focus| focus.twin.clone()).unwrap_or_default(),
+    ));
     // The audio block's words are also a read-only PL330 source, so the movie
     // channel's DMALDP from 0xfff1b020 reads zeros instead of refusing.
     let audio_words = spec
@@ -956,7 +969,9 @@ pub fn build(
                     model = model.with_movie_output(blocks::MOVIE_OUTPUT)?;
                 }
                 if base == blocks::LINE_GROUP_BASE {
-                    model = model.with_work(blocks::Work::LineGroupCurves)?;
+                    model = model
+                        .with_work(blocks::Work::LineGroupCurves)?
+                        .with_af_twin(af_twin.clone())?;
                 }
                 if let Some(work) = work {
                     let film = color.is_some();
@@ -1369,9 +1384,10 @@ pub fn build(
                 release_ticks,
                 drive_ticks,
                 poll_ticks,
+                focus,
             } => {
                 let (_, lines) = gates.as_ref().ok_or("The lens follows the reset gates")?;
-                let model = lens::LensPort::new(
+                let mut model = lens::LensPort::new(
                     lens_link.as_ref().ok_or("Missing lens link")?,
                     lens::Profile {
                         page,
@@ -1392,7 +1408,11 @@ pub fn build(
                     },
                     pins.clone().ok_or("The lens follows the GPIO bank")?,
                     lines.clone(),
-                )?;
+                )?
+                .with_af_twin(af_twin.clone());
+                if let Some(focus) = focus {
+                    model = model.with_actuator(focus.actuator);
+                }
                 devices.register(port, serial::REGISTERS, Box::new(model))?
             }
             Model::Decompressor { base, irq } => devices.register(

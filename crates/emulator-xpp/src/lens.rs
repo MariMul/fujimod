@@ -36,6 +36,22 @@
 //! Commands the profile does not answer are answered with 0 and counted.
 //! The lens's delays are declared inputs, not measurements; the lens samples
 //! the power output once per declared poll period.
+//!
+//! The focus packet: a message frame of command 0x56 carries the commanded
+//! destination in its 16 data bits (bits 16-31, most significant first); the
+//! lens's reply to 0x56 carries its position in the same 16-bit data field,
+//! between the command and the acknowledge bit. Command 0x40 is treated the
+//! same way as a move, but its data field is not modeled as a destination.
+//! The information page and command 0x20/0x26 replies are the profile's
+//! declared words.
+//!
+//! The optical element is modeled only when the coupled AF twin is enabled
+//! ([`crate::af_twin::AfTwin::enabled`]): [`FocusActuator`] then owns the
+//! position, the lens derives the move's duration from its slew rate and
+//! answers 0x56 with the reported position, and the port publishes the
+//! optical position to the twin. With the twin disabled, the port behaves
+//! exactly as before: a declared drive delay and the profile's static replies.
+use crate::af_twin::AfTwin;
 use crate::resets::ExternalLines;
 use crate::serial::DiscoveryPort;
 use fujimod_emulator_devices::{Cx, Device};
@@ -65,6 +81,8 @@ const DATA_SESSION: u32 = 0xc0;
 const DATA_PAGE_BYTES: usize = 0x800;
 /// Commands after which the lens moves and holds the ready line low.
 const MOVES: [u32; 2] = [0x40, 0x56];
+/// The focus drive: its data field is the commanded optical position.
+const FOCUS_DRIVE: u32 = 0x56;
 
 fn checksum(word: u32) -> u32 {
     ([7, 12, 17, 22, 27]
@@ -110,6 +128,21 @@ pub struct Wiring {
     pub contacts: Vec<(usize, usize, bool)>,
 }
 
+/// The opt-in focus model a run configuration declares for a lens.
+///
+/// Absent, the lens keeps its stock behaviour: no optical coordinate and the
+/// declared drive delay. Present, the actuator's declared dynamics are
+/// installed and the twin (disabled unless `twin.enabled` is set) is shared
+/// with the line-group scheduler.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FocusConfig {
+    /// The optical element's declared dynamics and starting position.
+    pub actuator: FocusActuator,
+    /// The coupled phase curves and their coupling to the element.
+    pub twin: AfTwin,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Link {
@@ -149,6 +182,151 @@ struct Line {
     poll_at: u64,
     drives: u64,
     unknown: BTreeMap<u32, u64>,
+    /// The optical element. Inert (nothing moves) until the coupled AF twin
+    /// enables the lens; still serialised, so a checkpoint taken mid-move
+    /// restores the element where it was. An inert element is left out of the
+    /// checkpoint, so stock checkpoints keep their exact bytes.
+    #[serde(default, skip_serializing_if = "actuator_is_inert")]
+    actuator: FocusActuator,
+}
+
+/// Whether the element was never configured or moved: nothing to serialise.
+fn actuator_is_inert(actuator: &FocusActuator) -> bool {
+    *actuator == FocusActuator::default()
+}
+
+/// The focus group's optical coordinate and its declared dynamics.
+///
+/// Positions are lens encoder steps, the same unit the focus packet's 16-bit
+/// data field carries. The model is declared, not measured:
+///
+/// - a commanded destination moves the position at `slew_steps_per_ms`
+///   encoder steps per millisecond;
+/// - `ticks_per_ms` states how many board ticks the model counts as a
+///   millisecond (declared, because board ticks are instruction-derived);
+/// - every direction reversal first spends `backlash_steps` of travel in the
+///   gear play, during which the encoder reports motion but the element stays,
+///   so the element settles up to `backlash_steps` short of the destination;
+/// - the move takes at least `min_move_ticks` and at most `max_move_ticks`.
+///
+/// Defaults are inert: no move is ever commanded while the twin is disabled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FocusActuator {
+    /// Optical element position, in encoder steps.
+    pub actual_pos: i32,
+    /// The encoder's position: it moves first through the direction reversal.
+    pub reported_pos: i32,
+    /// Commanded destination, in encoder steps.
+    pub target_pos: i32,
+    /// Travel limits of the element, inclusive.
+    pub min_pos: i32,
+    pub max_pos: i32,
+    /// Declared slew rate: encoder steps per millisecond.
+    pub slew_steps_per_ms: u32,
+    /// Declared gear play: travel spent before the element moves again after
+    /// a direction reversal.
+    pub backlash_steps: i32,
+    /// Direction of the last motion: -1, 0 (never moved) or +1.
+    pub last_dir: i8,
+    /// Board ticks the model counts as one millisecond.
+    pub ticks_per_ms: u64,
+    pub min_move_ticks: u64,
+    pub max_move_ticks: u64,
+    /// Play left in the current direction reversal.
+    slack_steps: i32,
+    /// Tick of the last command or step, the reference for the slew rate.
+    last_tick: u64,
+}
+impl Default for FocusActuator {
+    fn default() -> Self {
+        Self {
+            actual_pos: 0,
+            reported_pos: 0,
+            target_pos: 0,
+            min_pos: 0,
+            max_pos: 0xffff,
+            slew_steps_per_ms: 15,
+            backlash_steps: 0,
+            last_dir: 0,
+            ticks_per_ms: 1,
+            min_move_ticks: 1,
+            max_move_ticks: 1_000_000,
+            slack_steps: 0,
+            last_tick: 0,
+        }
+    }
+}
+impl FocusActuator {
+    /// Command a destination and return the declared duration of the move, in
+    /// ticks. A target outside the travel limits is clamped to them.
+    pub fn drive(&mut self, target: i32, now: u64) -> u64 {
+        self.target_pos = target.clamp(self.min_pos, self.max_pos);
+        self.last_tick = now;
+        let delta = u64::from(self.target_pos.abs_diff(self.reported_pos));
+        let slew = u64::from(self.slew_steps_per_ms.max(1));
+        let ticks = delta
+            .saturating_mul(self.ticks_per_ms.max(1))
+            .div_ceil(slew);
+        let low = self.min_move_ticks.max(1);
+        ticks.clamp(low, self.max_move_ticks.max(low))
+    }
+    /// True while the encoder has not reached the commanded destination.
+    pub fn is_moving(&self) -> bool {
+        self.reported_pos != self.target_pos
+    }
+    /// Move the encoder and the element toward the destination for the time
+    /// since the last step.
+    pub fn advance(&mut self, now: u64) {
+        let elapsed = now.saturating_sub(self.last_tick);
+        if elapsed == 0 {
+            return;
+        }
+        self.last_tick = now;
+        let remaining = i64::from(self.target_pos) - i64::from(self.reported_pos);
+        if remaining == 0 {
+            return;
+        }
+        let steps = i64::from(self.slew_steps_per_ms.max(1)) * elapsed as i64
+            / self.ticks_per_ms.max(1) as i64;
+        if steps <= 0 {
+            return;
+        }
+        let dir: i8 = if remaining > 0 { 1 } else { -1 };
+        if self.last_dir != 0 && dir != self.last_dir {
+            self.slack_steps = self.backlash_steps.max(0);
+        }
+        self.last_dir = dir;
+        let travel = steps.min(remaining.abs());
+        let through_play = travel.min(i64::from(self.slack_steps));
+        self.slack_steps -= through_play as i32;
+        self.reported_pos += (i64::from(dir) * travel) as i32;
+        self.actual_pos += (i64::from(dir) * (travel - through_play)) as i32;
+        self.reported_pos = self.reported_pos.clamp(self.min_pos, self.max_pos);
+        self.actual_pos = self.actual_pos.clamp(self.min_pos, self.max_pos);
+    }
+    /// The tick at which the next step is due while the element moves.
+    pub fn next_step(&self, now: u64) -> u64 {
+        let slew = u64::from(self.slew_steps_per_ms.max(1));
+        let ticks = self.ticks_per_ms.max(1).div_ceil(slew).max(1);
+        self.last_tick
+            .saturating_add(ticks)
+            .max(now.saturating_add(1))
+    }
+    /// Diagnostics of the element: never part of a checkpoint.
+    pub fn telemetry(&self) -> Value {
+        json!({
+            "actual_pos": self.actual_pos,
+            "reported_pos": self.reported_pos,
+            "target_pos": self.target_pos,
+            "min_pos": self.min_pos,
+            "max_pos": self.max_pos,
+            "slew_steps_per_ms": self.slew_steps_per_ms,
+            "backlash_steps": self.backlash_steps,
+            "last_dir": self.last_dir,
+            "slack_steps": self.slack_steps,
+        })
+    }
 }
 
 /// The link state shared by the port and the PL330, which reaches the
@@ -208,6 +386,9 @@ pub struct LensPort {
     wiring: Wiring,
     pins: SharedPins,
     lines: ExternalLines,
+    /// The coupled AF twin shared with the line-group scheduler. The port owns
+    /// it for serialisation and publishes its own optical position to it.
+    twin: Arc<Mutex<AfTwin>>,
 }
 impl LensPort {
     pub fn new(
@@ -251,7 +432,74 @@ impl LensPort {
             wiring,
             pins,
             lines,
+            twin: Arc::new(Mutex::new(AfTwin::default())),
         })
+    }
+    /// Share the coupled AF twin with the line-group scheduler and publish
+    /// this port's current optical position to it.
+    pub fn with_af_twin(mut self, twin: Arc<Mutex<AfTwin>>) -> Self {
+        self.twin = twin;
+        self.publish_position();
+        self
+    }
+    /// Start the optical element at a declared position and with declared
+    /// dynamics. Inert until the twin is enabled.
+    pub fn with_actuator(mut self, actuator: FocusActuator) -> Self {
+        self.line.actuator = actuator;
+        self.publish_position();
+        self
+    }
+    /// The twin's optical position follows the element; the scheduler reads it
+    /// from the shared state.
+    fn publish_position(&self) {
+        if let Ok(mut twin) = self.twin.lock() {
+            twin.lens_pos = self.line.actuator.actual_pos;
+        }
+    }
+    fn twin_enabled(&self) -> bool {
+        self.twin.lock().is_ok_and(|twin| twin.enabled)
+    }
+    /// Advance the optical element by the elapsed ticks while it moves.
+    fn advance_actuator(&mut self, now: u64) {
+        if self.line.actuator.is_moving() && self.twin_enabled() {
+            self.line.actuator.advance(now);
+            self.publish_position();
+        }
+    }
+    /// Host control of the coupling while the board is stopped.
+    pub fn configure_af_twin(
+        &mut self,
+        enabled: bool,
+        subject_pos: i32,
+        steps_per_bin: f32,
+        slew_steps_per_ms: u32,
+        backlash_steps: i32,
+    ) {
+        if let Ok(mut twin) = self.twin.lock() {
+            twin.enabled = enabled;
+            twin.subject_pos = subject_pos;
+            twin.steps_per_bin = steps_per_bin;
+            twin.lens_pos = self.line.actuator.actual_pos;
+        }
+        self.line.actuator.slew_steps_per_ms = slew_steps_per_ms.max(1);
+        self.line.actuator.backlash_steps = backlash_steps.max(0);
+        self.line.actuator.slack_steps = self
+            .line
+            .actuator
+            .slack_steps
+            .min(self.line.actuator.backlash_steps);
+    }
+    /// Diagnostics of the coupling and the optical element as JSON.
+    pub fn af_twin_json(&self) -> Value {
+        let mut value = self
+            .twin
+            .lock()
+            .map(|twin| twin.telemetry())
+            .unwrap_or(Value::Null);
+        if let Value::Object(map) = &mut value {
+            map.insert("actuator".into(), self.line.actuator.telemetry());
+        }
+        value
     }
     fn set_ready(&mut self, cx: &mut Cx<'_>, high: bool) {
         let (port, pin) = self.wiring.ready;
@@ -367,21 +615,36 @@ impl LensPort {
             link.reply = 0;
             if received != 0 {
                 let id = command(received);
+                let mut position_reply = None;
                 if id == PAGE_SIZE {
                     link.page_size = 1 << (received >> 27 & 0xf);
                 } else if MOVES.contains(&id) && self.line.released {
                     self.line.drives += 1;
+                    let mut duration = self.timing.drive;
+                    if id == FOCUS_DRIVE
+                        && let Ok(mut twin) = self.twin.lock()
+                        && twin.enabled
+                    {
+                        twin.lens_moves = twin.lens_moves.wrapping_add(1);
+                        let target = i32::from((received >> 16) as u16);
+                        duration = self.line.actuator.drive(target, cx.now());
+                        twin.lens_pos = self.line.actuator.actual_pos;
+                        position_reply = Some(self.line.actuator.reported_pos as u16);
+                    }
                     if self.line.drive_until.is_none() {
                         self.set_ready(cx, false);
                     }
-                    self.line.drive_until = cx.now().checked_add(self.timing.drive);
+                    self.line.drive_until = cx.now().checked_add(duration);
                 }
-                let data = match self.profile.replies.get(&id) {
-                    Some(&data) => u32::from(data),
-                    None => {
-                        *self.line.unknown.entry(id).or_default() += 1;
-                        0
-                    }
+                let data = match position_reply {
+                    Some(data) => u32::from(data),
+                    None => match self.profile.replies.get(&id) {
+                        Some(&data) => u32::from(data),
+                        None => {
+                            *self.line.unknown.entry(id).or_default() += 1;
+                            0
+                        }
+                    },
                 };
                 link.reply = seal(data << 16 | id << 6);
             }
@@ -454,12 +717,15 @@ impl Device for LensPort {
                     self.line.ready_at = now.checked_add(self.timing.ready);
                 }
                 (false, true) => {
+                    // A lens that loses its power drops back to its inert
+                    // defaults: the element position included.
                     self.line = Line {
                         poll_at: self.line.poll_at,
                         drives: self.line.drives,
                         unknown: std::mem::take(&mut self.line.unknown),
                         ..Line::default()
                     };
+                    self.publish_position();
                     self.set_ready(cx, true);
                 }
                 _ => {}
@@ -479,15 +745,18 @@ impl Device for LensPort {
             self.line.drive_until = None;
             self.set_ready(cx, true);
         }
+        self.advance_actuator(now);
     }
     fn next_deadline(&self, now: u64) -> Option<u64> {
         let closing = self.link.lock().unwrap().closing;
+        let moving = self.line.actuator.is_moving() && self.twin_enabled();
         [
             closing.then(|| now + 1),
             Some(self.line.poll_at),
             self.line.ready_at,
             self.line.release_at,
             self.line.drive_until,
+            moving.then(|| self.line.actuator.next_step(now)),
         ]
         .into_iter()
         .flatten()
@@ -503,6 +772,16 @@ impl Device for LensPort {
             "line": self.line,
         })
     }
+    fn diagnostic_state(&self) -> Value {
+        let mut state = self.save();
+        // Read the flag first: af_twin_json takes the same lock again.
+        if self.twin_enabled()
+            && let Value::Object(map) = &mut state
+        {
+            map.insert("twin".into(), self.af_twin_json());
+        }
+        state
+    }
     fn restore(&mut self, value: &Value) -> Result<(), String> {
         let link: Link =
             serde_json::from_value(value["link"].clone()).map_err(|e| e.to_string())?;
@@ -512,6 +791,7 @@ impl Device for LensPort {
         self.port.restore(&value["port"])?;
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
         self.line = line;
+        self.publish_position();
         Ok(())
     }
     /// The port is a child; the link shared with the PL330 source is restored
@@ -544,6 +824,7 @@ impl Device for LensPort {
         self.port.restore_checkpoint(&saved.children()[0])?;
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
         self.line = line;
+        self.publish_position();
         Ok(())
     }
     fn fingerprint(&self) -> Result<Value, String> {
@@ -552,7 +833,18 @@ impl Device for LensPort {
 }
 impl LensPort {
     fn check(&self, link: &Link, line: &Line) -> Result<(), String> {
-        if !line.poll_at.is_multiple_of(self.timing.poll) || link.page_size > 1 << 15 {
+        let actuator = &line.actuator;
+        if !line.poll_at.is_multiple_of(self.timing.poll)
+            || link.page_size > 1 << 15
+            || actuator.min_pos > actuator.max_pos
+            || actuator.slew_steps_per_ms == 0
+            || actuator.ticks_per_ms == 0
+            || actuator.backlash_steps < 0
+            || actuator.slack_steps < 0
+            || actuator.slack_steps > actuator.backlash_steps
+            || ![-1, 0, 1].contains(&actuator.last_dir)
+            || actuator.max_move_ticks < actuator.min_move_ticks.max(1)
+        {
             return Err("Invalid lens checkpoint".into());
         }
         Ok(())
@@ -603,6 +895,16 @@ mod tests {
             base: lens.wiring.base,
             link: lens.link.clone(),
         }
+    }
+    /// Bring the lens through the power-on handshake to its released state.
+    fn power_on(lens: &mut LensPort, h: &mut TestHost, pins: &SharedPins) {
+        let gpio = &mut fujimod_emulator_ip::socionext::gpio::Gpio::new(0xfff0_c000, pins.clone())
+            .unwrap();
+        write(gpio, h, 0xfff0_c000 + 14 * 0x40 + 4, 0x0001_0001);
+        advance(lens, h, 10);
+        advance(lens, h, 110);
+        advance(lens, h, 1110);
+        assert!(lens.line.released && pins.lock().unwrap().input(14, 1));
     }
     /// One transfer: the body's word out, the lens's word back.
     fn transfer(lens: &mut LensPort, h: &mut TestHost, body: u32) -> u32 {
@@ -725,6 +1027,171 @@ mod tests {
         advance(&mut lens, &mut h, 1160);
         assert!(pins.lock().unwrap().input(14, 1));
         assert_eq!(lens.line.drives, 1);
+    }
+
+    /// Send focus destination `position` and read the position the reply
+    /// carries. The reply to a message frame leaves two frames later.
+    fn focus(lens: &mut LensPort, h: &mut TestHost, position: u16) -> u16 {
+        let packet = seal(u32::from(position) << 16 | FOCUS_DRIVE << 6);
+        // A message frame, the acknowledge frame the body sends back, the next
+        // message frame that returns the reply, then the frame that acknowledges
+        // the lens's answer so the next command starts clean.
+        transfer(lens, h, packet);
+        transfer(lens, h, seal(ACK));
+        let reply = transfer(lens, h, 0);
+        transfer(lens, h, seal(ACK));
+        assert_eq!(command(reply), FOCUS_DRIVE);
+        (reply >> 16) as u16
+    }
+
+    #[test]
+    fn a_disabled_twin_keeps_the_declared_drive_delay_and_the_element_still() {
+        let (mut lens, pins) = lens();
+        let mut h = TestHost::new();
+        power_on(&mut lens, &mut h, &pins);
+        // The profile answers 0x56 with 0; the reply is unchanged.
+        assert_eq!(focus(&mut lens, &mut h, 400), 0);
+        let drive = lens.timing.drive;
+        assert_eq!(lens.line.drive_until, Some(1110 + drive));
+        assert_eq!(lens.line.actuator, FocusActuator::default());
+        advance(&mut lens, &mut h, 1110 + drive);
+        assert_eq!(lens.line.actuator.actual_pos, 0);
+        assert_eq!(lens.twin.lock().unwrap().lens_moves, 0);
+    }
+
+    #[test]
+    fn an_enabled_focus_drive_moves_at_its_slew_rate_and_bridges_backlash() {
+        let (mut lens, pins) = lens();
+        let mut h = TestHost::new();
+        lens.configure_af_twin(true, 300, 100.0, 15, 12);
+        power_on(&mut lens, &mut h, &pins);
+        // 300 steps at 15 steps per tick: twenty ticks. The element starts at
+        // rest, so the first move spends no direction-reversal play.
+        assert_eq!(focus(&mut lens, &mut h, 300), 0);
+        assert_eq!(lens.line.actuator.target_pos, 300);
+        assert_eq!(lens.line.drive_until, Some(1110 + 20));
+        assert_eq!(lens.twin.lock().unwrap().lens_moves, 1);
+        // Halfway the encoder has moved 150 steps and the element with it.
+        advance(&mut lens, &mut h, 1120);
+        assert_eq!(lens.line.actuator.reported_pos, 150);
+        assert_eq!(lens.line.actuator.actual_pos, 150);
+        assert_eq!(lens.twin.lock().unwrap().lens_pos, 150);
+        advance(&mut lens, &mut h, 1130);
+        assert_eq!(lens.line.actuator.actual_pos, 300);
+        assert!(pins.lock().unwrap().input(14, 1));
+        // The reply now carries the reported position.
+        assert_eq!(focus(&mut lens, &mut h, 100), 300);
+        // Reversing spends twelve steps of play: the encoder reaches 100 while
+        // the element settles at 112.
+        advance(&mut lens, &mut h, 1130 + 14);
+        assert_eq!(lens.line.actuator.reported_pos, 100);
+        assert_eq!(lens.line.actuator.actual_pos, 112);
+        assert_eq!(lens.line.actuator.last_dir, -1);
+        assert_eq!(lens.twin.lock().unwrap().lens_pos, 112);
+        // A further move the same way carries the element on at once.
+        assert_eq!(focus(&mut lens, &mut h, 40), 100);
+        advance(&mut lens, &mut h, 1130 + 14 + 4);
+        assert_eq!(lens.line.actuator.reported_pos, 40);
+        assert_eq!(lens.line.actuator.actual_pos, 52);
+    }
+
+    #[test]
+    fn a_checkpoint_mid_move_restores_the_element_and_its_play() {
+        let (mut lens, pins) = lens();
+        let mut h = TestHost::new();
+        lens.configure_af_twin(true, 300, 100.0, 15, 12);
+        power_on(&mut lens, &mut h, &pins);
+        focus(&mut lens, &mut h, 300);
+        advance(&mut lens, &mut h, 1120);
+        let middle = lens.line.actuator.clone();
+        assert!(middle.actual_pos > 0 && middle.actual_pos < 300);
+        let saved = lens.checkpoint().unwrap();
+        advance(&mut lens, &mut h, 1130);
+        assert_eq!(lens.line.actuator.actual_pos, 300);
+        lens.restore_checkpoint(&saved).unwrap();
+        assert_eq!(lens.line.actuator, middle);
+        // The published optical position follows the restored element.
+        assert_eq!(lens.twin.lock().unwrap().lens_pos, middle.actual_pos);
+        // Replaying the rest of the move reaches the same end.
+        advance(&mut lens, &mut h, 1130);
+        assert_eq!(lens.line.actuator.actual_pos, 300);
+        assert_eq!(lens.line.actuator.reported_pos, 300);
+        // An inert element is left out of the checkpoint, so a stock lens keeps
+        // the stock checkpoint bytes; a moving one is carried.
+        let (stock, _) = self::lens();
+        let plain = serde_json::to_value(&stock.line).unwrap();
+        assert!(plain.get("actuator").is_none());
+        // A payload written before the element existed still decodes.
+        let older: Line = serde_json::from_value(plain).unwrap();
+        assert_eq!(older.actuator, FocusActuator::default());
+        assert!(serde_json::to_value(&lens.line).unwrap().get("actuator").is_some());
+    }
+
+    #[test]
+    fn the_coupled_twin_moves_the_phase_curve_and_closes_the_focus_error() {
+        use crate::blocks::{Block, Job, LINE_GROUP_BASE, Work};
+        const OUTPUT: usize = 0x1000;
+        const SAMPLES: usize = 0x5c;
+        let (mut lens, pins) = lens();
+        let mut h = TestHost::new();
+        // 640 steps of focus error at 64 steps per phase bin: ten bins.
+        lens.configure_af_twin(true, 640, 64.0, 15, 0);
+        let twin = lens.twin.clone();
+        power_on(&mut lens, &mut h, &pins);
+        let mut unit = Block::new(LINE_GROUP_BASE, 0x1000, vec![(0, 1)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (4, 1),
+                status: Some((0x108, 1)),
+                stop: None,
+                irq: 123,
+                ticks: 10,
+            })
+            .unwrap()
+            .with_strobe_start()
+            .unwrap()
+            .with_work(Work::LineGroupCurves)
+            .unwrap()
+            .with_af_twin(twin.clone())
+            .unwrap();
+        let mut host = TestHost::new();
+        let run = |unit: &mut Block, host: &mut TestHost| {
+            write(unit, host, LINE_GROUP_BASE + 0x18, OUTPUT as u32);
+            write(unit, host, LINE_GROUP_BASE + 4, 1 << 16);
+            write(unit, host, LINE_GROUP_BASE + 4, 1 << 16 | 1);
+            advance(unit, host, host.now + 10);
+            write(unit, host, LINE_GROUP_BASE + 0x108, 1);
+            let block = OUTPUT..OUTPUT + 0x200;
+            let word = |sample: usize| {
+                u32::from_le_bytes(
+                    host.ram[block.start + SAMPLES + sample * 4..][..4]
+                        .try_into()
+                        .unwrap(),
+                )
+            };
+            (0..50).min_by_key(|&sample| word(sample)).unwrap()
+        };
+        // The minimum sits ten bins right of the zero-shift centre.
+        assert_eq!(run(&mut unit, &mut host), 35);
+        let telemetry = lens.af_twin_json();
+        assert_eq!(telemetry["pdaf_jobs"].as_u64(), Some(1));
+        assert_eq!(telemetry["last_k_star"].as_f64(), Some(35.0));
+        assert_eq!(telemetry["last_focus_err"].as_i64(), Some(640));
+        // Driving the element onto the subject closes the error: the minimum
+        // returns to the centre and the telemetry follows.
+        assert_eq!(focus(&mut lens, &mut h, 640), 0);
+        advance(&mut lens, &mut h, 1110 + 43);
+        assert_eq!(twin.lock().unwrap().lens_pos, 640);
+        assert_eq!(run(&mut unit, &mut host), 25);
+        let telemetry = lens.af_twin_json();
+        assert_eq!(telemetry["pdaf_jobs"].as_u64(), Some(2));
+        assert_eq!(telemetry["last_k_star"].as_f64(), Some(25.0));
+        assert_eq!(telemetry["last_focus_err"].as_i64(), Some(0));
+        assert_eq!(telemetry["lens_moves"].as_u64(), Some(1));
+        // The stopped-board diagnostics carry the same telemetry.
+        let state = lens.diagnostic_state();
+        assert_eq!(state["twin"]["enabled"].as_bool(), Some(true));
+        assert_eq!(state["twin"]["pdaf_jobs"].as_u64(), Some(2));
     }
 
     #[test]

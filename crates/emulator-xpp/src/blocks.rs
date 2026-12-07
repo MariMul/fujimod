@@ -87,6 +87,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::af_twin::{AfTwin, PdafCurveConfig};
+
 /// Words a block publishes: its current register file.
 pub type Published = Arc<Mutex<BTreeMap<u64, u32>>>;
 
@@ -310,7 +312,9 @@ const RESIZE_PACKED_422_PLAYBACK: u32 = 0x1111_0002;
 /// curve per block of `LINE_GROUP_BLOCK_BYTES`: a zero-shift minimum at sample
 /// 25 of 50, so a downstream global-minimum search accepts the curve. The real
 /// engine computes the costs from sensor phase data, which is not modeled, so
-/// the curve is a declared stand-in, not a measurement.
+/// the curve is a declared stand-in, not a measurement. A block wired to the
+/// coupled AF twin ([`crate::af_twin`]) may shift that minimum and shape the
+/// curves; the default configuration writes exactly the zero-shift bytes.
 pub const LINE_GROUP_BASE: u64 = 0xfff7_0000;
 const LINE_GROUP_OUTPUT: u64 = 0x18;
 /// Blocks in the declared output set: 0x2000 bytes of 0x200-byte curves.
@@ -322,18 +326,14 @@ const LINE_GROUP_HEADER: [u32; 8] = [100, 0, 0, 0, 0, 0, 0, 0];
 /// samples centred on block byte 0xc0 (sample index 25).
 const LINE_GROUP_SAMPLE_WINDOW: usize = 0x5c;
 const LINE_GROUP_CURVE_SAMPLES: usize = 50;
-/// Cost floor and quadratic rise of the declared curve: `1000 + 40*d*d`.
-const LINE_GROUP_CURVE_FLOOR: u32 = 1000;
-const LINE_GROUP_CURVE_STEP: u32 = 40;
-/// One declared 0x200-byte curve block.
-fn line_group_curve() -> Vec<u8> {
+/// One declared 0x200-byte curve block of `lane` in job number `job`.
+fn line_group_curve(config: &PdafCurveConfig, job: u64, lane: usize) -> Vec<u8> {
     let mut block = vec![0; LINE_GROUP_BLOCK_BYTES];
     for (index, word) in LINE_GROUP_HEADER.iter().enumerate() {
         block[index * 4..][..4].copy_from_slice(&word.to_le_bytes());
     }
     for sample in 0..LINE_GROUP_CURVE_SAMPLES {
-        let distance = sample as i32 - (LINE_GROUP_CURVE_SAMPLES / 2) as i32;
-        let cost = LINE_GROUP_CURVE_FLOOR + LINE_GROUP_CURVE_STEP * (distance * distance) as u32;
+        let cost = config.cost(sample, job, lane);
         let offset = LINE_GROUP_SAMPLE_WINDOW + sample * 4;
         block[offset..][..4].copy_from_slice(&cost.to_le_bytes());
     }
@@ -470,6 +470,9 @@ pub struct Block {
     /// The last developed picture and what it was developed from; derived
     /// output only, never part of the block's state.
     film_frame: Mutex<Option<FilmFrame>>,
+    /// The coupled AF twin, when the board wires one in. Disabled by default:
+    /// the coupling is inert and only records job telemetry.
+    af_twin: Option<Arc<Mutex<AfTwin>>>,
     state: State,
 }
 /// One developed film picture and its inputs.
@@ -523,6 +526,7 @@ impl Block {
             film_light: None,
             film_picture: None,
             film_frame: Mutex::new(None),
+            af_twin: None,
             state: State::default(),
         })
     }
@@ -581,6 +585,16 @@ impl Block {
             return Err("Invalid X-Processor Pro register block work".into());
         }
         self.work = Some(work);
+        Ok(self)
+    }
+    /// Wire the coupled AF twin: a line-group block then follows the shared
+    /// phase shift and records its completed jobs. Only a curve writer can be
+    /// coupled.
+    pub fn with_af_twin(mut self, twin: Arc<Mutex<AfTwin>>) -> Result<Self, String> {
+        if !matches!(self.work, Some(Work::LineGroupCurves)) {
+            return Err("Only a line-group curve block follows the AF twin".into());
+        }
+        self.af_twin = Some(twin);
         Ok(self)
     }
     /// Publish this block's words to `words`.
@@ -797,6 +811,12 @@ impl Block {
     /// Write the declared correlation curve set of a finished line group to
     /// the output block-set base the firmware programmed. An unprogrammed base
     /// writes nothing; a base outside guest RAM is a model failure.
+    ///
+    /// Every lane follows the coupled AF twin when one is wired in: the shift
+    /// comes from the twin's phase error (or from its configured shift while
+    /// the coupling is off), and the twin records the completed job. The job
+    /// number the noise uses is the block's own checkpointed job count, so a
+    /// restored run reproduces the same curves.
     fn write_line_group_curves(&self, cx: &mut Cx<'_>) -> Result<(), String> {
         let base = u64::from(
             self.state
@@ -808,10 +828,21 @@ impl Block {
         if base == 0 {
             return Ok(());
         }
-        let curve = line_group_curve();
+        let job = self.state.jobs;
+        let config = match &self.af_twin {
+            Some(twin) => {
+                let mut twin = twin.lock().map_err(|_| "AF twin state poisoned")?;
+                let shift = twin.record_job();
+                PdafCurveConfig {
+                    k_star_q8: shift,
+                    ..twin.curve.clone()
+                }
+            }
+            None => PdafCurveConfig::default(),
+        };
         let mut set = Vec::with_capacity(LINE_GROUP_BLOCK_BYTES * LINE_GROUP_BLOCKS);
-        for _ in 0..LINE_GROUP_BLOCKS {
-            set.extend_from_slice(&curve);
+        for lane in 0..LINE_GROUP_BLOCKS {
+            set.extend_from_slice(&line_group_curve(&config, job, lane));
         }
         cx.ram_write(base, &set)
             .map_err(|e| format!("Line-group curve output outside RAM: {e}"))
@@ -2376,10 +2407,9 @@ mod tests {
             assert!(host.ram[at + 4..at + 0x20].iter().all(|&byte| byte == 0));
             assert!(host.ram[at + 0x20..at + 0x5c].iter().all(|&byte| byte == 0));
             for sample in 0..LINE_GROUP_CURVE_SAMPLES {
-                let distance = sample as i32 - (LINE_GROUP_CURVE_SAMPLES / 2) as i32;
                 assert_eq!(
                     word(0x5c + sample * 4),
-                    LINE_GROUP_CURVE_FLOOR + LINE_GROUP_CURVE_STEP * (distance * distance) as u32
+                    PdafCurveConfig::default().cost(sample, 0, block)
                 );
             }
             assert!(
@@ -2390,6 +2420,100 @@ mod tests {
         }
         assert_eq!(unit.state.jobs, 2);
         assert_eq!(unit.state.status, 1);
+    }
+
+    /// The legacy zero-shift curve, written out here rather than derived from
+    /// the coupled configuration, so the default bytes stay pinned.
+    fn legacy_curve() -> Vec<u8> {
+        let mut block = vec![0; LINE_GROUP_BLOCK_BYTES];
+        block[0..4].copy_from_slice(&100u32.to_le_bytes());
+        for sample in 0..50usize {
+            let distance = sample as i32 - 25;
+            let cost = 1000 + 40 * (distance * distance) as u32;
+            block[0x5c + sample * 4..][..4].copy_from_slice(&cost.to_le_bytes());
+        }
+        block
+    }
+
+    #[test]
+    fn the_default_curve_matches_the_legacy_bytes_and_a_shift_moves_its_minimum() {
+        assert_eq!(
+            line_group_curve(&PdafCurveConfig::default(), 11, 5),
+            legacy_curve()
+        );
+        let shifted = PdafCurveConfig {
+            k_star_q8: 30 << 8,
+            ..PdafCurveConfig::default()
+        };
+        let curve = line_group_curve(&shifted, 0, 0);
+        let sample = |bin: usize| {
+            u32::from_le_bytes(curve[0x5c + bin * 4..][..4].try_into().unwrap())
+        };
+        let minimum = (0..50).min_by_key(|&bin| sample(bin)).unwrap();
+        assert_eq!(minimum, 30);
+        assert_eq!(sample(30), 1000);
+    }
+
+    #[test]
+    fn a_finished_line_group_follows_the_coupled_twins_phase_error() {
+        use fujimod_emulator_devices::test_host::advance;
+        const SCHEDULER: u64 = LINE_GROUP_BASE;
+        const OUTPUT: usize = 0x1000;
+        let twin = Arc::new(Mutex::new(AfTwin {
+            enabled: true,
+            subject_pos: 500,
+            steps_per_bin: 100.0,
+            ..AfTwin::default()
+        }));
+        let mut unit = Block::new(SCHEDULER, 0x1000, vec![(0, 1)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (4, 1),
+                status: Some((0x108, 1)),
+                stop: None,
+                irq: 123,
+                ticks: 10,
+            })
+            .unwrap()
+            .with_strobe_start()
+            .unwrap()
+            .with_work(Work::LineGroupCurves)
+            .unwrap()
+            .with_af_twin(twin.clone())
+            .unwrap();
+        // Only a curve writer may follow the twin.
+        assert!(
+            Block::new(SCHEDULER, 0x1000, vec![(0, 1)], None)
+                .unwrap()
+                .with_af_twin(twin.clone())
+                .is_err()
+        );
+        let mut host = TestHost::new();
+        let run = |unit: &mut Block, host: &mut TestHost| {
+            write(unit, host, SCHEDULER, 0);
+            write(unit, host, SCHEDULER + LINE_GROUP_OUTPUT, OUTPUT as u32);
+            write(unit, host, SCHEDULER + 4, 1 << 16);
+            write(unit, host, SCHEDULER + 4, 1 << 16 | 1);
+            advance(unit, host, host.now + 10);
+            write(unit, host, SCHEDULER + 0x108, 1);
+            let at = OUTPUT + LINE_GROUP_BLOCK_BYTES * 3;
+            (0..LINE_GROUP_CURVE_SAMPLES)
+                .min_by_key(|&sample| {
+                    u32::from_le_bytes(
+                        host.ram[at + LINE_GROUP_SAMPLE_WINDOW + sample * 4..][..4]
+                            .try_into()
+                            .unwrap(),
+                    )
+                })
+                .unwrap()
+        };
+        // 500 steps of error at 100 steps per bin: five bins right of centre.
+        assert_eq!(run(&mut unit, &mut host), 30);
+        twin.lock().unwrap().lens_pos = 500;
+        assert_eq!(run(&mut unit, &mut host), 25);
+        let twin = twin.lock().unwrap();
+        assert_eq!(twin.pdaf_jobs, 2);
+        assert_eq!(twin.last_focus_err, 0);
     }
 
     #[test]

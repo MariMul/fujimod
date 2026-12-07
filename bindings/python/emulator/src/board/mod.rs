@@ -1719,6 +1719,44 @@ impl Board {
         let bytes = self.board()?.device_buffer(kind, name).map_err(error)?;
         Ok(PyBytes::new(py, &bytes))
     }
+    /// The coupled AF twin's telemetry and optical position as JSON, or a
+    /// runtime error when the run's lens has no focus model.
+    fn xpp_af_twin(&self) -> PyResult<String> {
+        let id = self.xpp_node("lens")?;
+        let twin = self
+            .board()?
+            .with_device::<fujimod_emulator_xpp::lens::LensPort, _>(id, |lens| {
+                lens.af_twin_json()
+            })
+            .map_err(error)?;
+        Ok(twin.to_string())
+    }
+    /// Enable the coupled AF twin on the stopped board: the subject position
+    /// in encoder steps, the steps per correlation bin, and the optical
+    /// element's slew and gear play.
+    #[pyo3(signature = (enabled, subject_pos, steps_per_bin, slew_steps_per_ms = 15, backlash_steps = 0))]
+    fn xpp_af_twin_configure(
+        &mut self,
+        enabled: bool,
+        subject_pos: i32,
+        steps_per_bin: f32,
+        slew_steps_per_ms: u32,
+        backlash_steps: i32,
+    ) -> PyResult<()> {
+        let id = self.xpp_node("lens")?;
+        self.board_mut()?
+            .with_device_inputs::<fujimod_emulator_xpp::lens::LensPort, _>(id, |lens, _| {
+                lens.configure_af_twin(
+                    enabled,
+                    subject_pos,
+                    steps_per_bin,
+                    slew_steps_per_ms,
+                    backlash_steps,
+                );
+                Ok(())
+            })
+            .map_err(error)
+    }
     /// Set one X-Processor Pro ADC channel's result (a key on a resistor
     /// ladder) on the stopped board.
     fn xpp_adc_input(&mut self, node: &str, channel: usize, sample: u16) -> PyResult<()> {
