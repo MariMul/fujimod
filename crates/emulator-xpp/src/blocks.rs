@@ -227,6 +227,8 @@ pub enum Work {
     Resize,
     /// The XP4 audio format converter: see [`AUDIO_CONTROL`].
     Audio,
+    /// The X-T20 2.11 line-group/2D scheduler: see [`LINE_GROUP_CURVE_SAMPLES`].
+    LineGroupCurves,
 }
 /// X-T3 5.11 audio format converter 0xfffa8000, as its driver programs it
 /// (0x1091220, 0x1091630):
@@ -301,6 +303,43 @@ const RESIZE_PACKED_422: u32 = 0x1100_0002;
 /// picture to the display. Their effect is not modeled; the layout is
 /// declared packed 4:2:2 as well.
 const RESIZE_PACKED_422_PLAYBACK: u32 = 0x1111_0002;
+/// X-T20 2.11 line-group/2D scheduler register block.
+///
+/// The block receives an output block-set base in [`LINE_GROUP_OUTPUT`] and a
+/// line count in +0x1c. A finished group writes one declared correlation cost
+/// curve per block of `LINE_GROUP_BLOCK_BYTES`: a zero-shift minimum at sample
+/// 25 of 50, so a downstream global-minimum search accepts the curve. The real
+/// engine computes the costs from sensor phase data, which is not modeled, so
+/// the curve is a declared stand-in, not a measurement.
+pub const LINE_GROUP_BASE: u64 = 0xfff7_0000;
+const LINE_GROUP_OUTPUT: u64 = 0x18;
+/// Blocks in the declared output set: 0x2000 bytes of 0x200-byte curves.
+const LINE_GROUP_BLOCKS: usize = 16;
+const LINE_GROUP_BLOCK_BYTES: usize = 0x200;
+/// Eight header words of a curve block: score 100, then unused zeros.
+const LINE_GROUP_HEADER: [u32; 8] = [100, 0, 0, 0, 0, 0, 0, 0];
+/// Sample window the curve reader copies: blocks 0x5c..0x123, 50 u32 cost
+/// samples centred on block byte 0xc0 (sample index 25).
+const LINE_GROUP_SAMPLE_WINDOW: usize = 0x5c;
+const LINE_GROUP_CURVE_SAMPLES: usize = 50;
+/// Cost floor and quadratic rise of the declared curve: `1000 + 40*d*d`.
+const LINE_GROUP_CURVE_FLOOR: u32 = 1000;
+const LINE_GROUP_CURVE_STEP: u32 = 40;
+/// One declared 0x200-byte curve block.
+fn line_group_curve() -> Vec<u8> {
+    let mut block = vec![0; LINE_GROUP_BLOCK_BYTES];
+    for (index, word) in LINE_GROUP_HEADER.iter().enumerate() {
+        block[index * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    for sample in 0..LINE_GROUP_CURVE_SAMPLES {
+        let distance = sample as i32 - (LINE_GROUP_CURVE_SAMPLES / 2) as i32;
+        let cost = LINE_GROUP_CURVE_FLOOR + LINE_GROUP_CURVE_STEP * (distance * distance) as u32;
+        let offset = LINE_GROUP_SAMPLE_WINDOW + sample * 4;
+        block[offset..][..4].copy_from_slice(&cost.to_le_bytes());
+    }
+    block
+}
+
 /// Picture a live-view output unit writes at each frame.
 #[derive(Clone, Debug, PartialEq)]
 enum Picture {
@@ -538,6 +577,7 @@ impl Block {
             Work::Develop { phase } if phase.0 < 6 && phase.1 < 6 => DEVELOP_RAW_DESTINATION_STRIDE,
             Work::Resize => RESIZE_FORMAT,
             Work::Audio => AUDIO_DESTINATION_PITCH,
+            Work::LineGroupCurves => LINE_GROUP_OUTPUT,
             Work::Develop { .. } => return Err("Invalid X-Trans phase".into()),
         };
         if self.job.is_none() || words >= self.size {
@@ -662,6 +702,7 @@ impl Block {
         let stride = |o| word(o) as usize * 2;
         let (rows, destination, destination_stride) = match work {
             Work::Audio => return Err("The audio converter converts through its own path".into()),
+            Work::LineGroupCurves => return self.write_line_group_curves(cx),
             Work::Develop { phase } => {
                 if word(DEVELOP_MODE) == DEVELOP_RAW_OUTPUT
                     && word(DEVELOP_CONTROL) & 7 == 7
@@ -755,6 +796,28 @@ impl Block {
                 .map_err(|e| format!("Still picture outside RAM: {e}"))?;
         }
         Ok(())
+    }
+    /// Write the declared correlation curve set of a finished line group to
+    /// the output block-set base the firmware programmed. An unprogrammed base
+    /// writes nothing; a base outside guest RAM is a model failure.
+    fn write_line_group_curves(&self, cx: &mut Cx<'_>) -> Result<(), String> {
+        let base = u64::from(
+            self.state
+                .words
+                .get(&LINE_GROUP_OUTPUT)
+                .copied()
+                .unwrap_or(0),
+        );
+        if base == 0 {
+            return Ok(());
+        }
+        let curve = line_group_curve();
+        let mut set = Vec::with_capacity(LINE_GROUP_BLOCK_BYTES * LINE_GROUP_BLOCKS);
+        for _ in 0..LINE_GROUP_BLOCKS {
+            set.extend_from_slice(&curve);
+        }
+        cx.ram_write(base, &set)
+            .map_err(|e| format!("Line-group curve output outside RAM: {e}"))
     }
     /// Words that read a fixed value: ready words a driver compares for
     /// equality before a run (0xfffc3000 +0xdc and 0xfff7e000 +0x1c read
@@ -2187,6 +2250,81 @@ mod tests {
         access(&mut unit, &mut h, SCHEDULER + 4, 1 << 16);
         access(&mut unit, &mut h, SCHEDULER + 4, 1 << 16 | 1);
         assert_eq!(unit.next_deadline(20), Some(20));
+    }
+
+    #[test]
+    fn a_finished_line_group_writes_its_declared_curve_set() {
+        use fujimod_emulator_devices::test_host::advance;
+        const SCHEDULER: u64 = LINE_GROUP_BASE;
+        const OUTPUT: usize = 0x1000;
+        let mut unit = Block::new(SCHEDULER, 0x1000, vec![(0, 1)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (4, 1),
+                status: Some((0x108, 1)),
+                stop: None,
+                irq: 123,
+                ticks: 10,
+            })
+            .unwrap()
+            .with_strobe_start()
+            .unwrap()
+            .with_work(Work::LineGroupCurves)
+            .unwrap();
+        assert!(
+            Block::new(SCHEDULER, 0x1000, vec![(0, 1)], None)
+                .unwrap()
+                .with_work(Work::LineGroupCurves)
+                .is_err()
+        );
+        let mut host = TestHost::new();
+        host.ram[OUTPUT..OUTPUT + LINE_GROUP_BLOCK_BYTES * LINE_GROUP_BLOCKS].fill(0xaa);
+        write(&mut unit, &mut host, SCHEDULER, 0);
+        write(&mut unit, &mut host, SCHEDULER + 4, 1 << 16);
+        write(&mut unit, &mut host, SCHEDULER + 4, 1 << 16 | 1);
+        advance(&mut unit, &mut host, 9);
+        assert_eq!(unit.state.jobs, 0);
+        advance(&mut unit, &mut host, 10);
+        assert_eq!(unit.state.jobs, 1);
+        // Without a programmed output base the completed group writes nothing.
+        assert!(
+            host.ram[OUTPUT..OUTPUT + LINE_GROUP_BLOCK_BYTES * LINE_GROUP_BLOCKS]
+                .iter()
+                .all(|&byte| byte == 0xaa)
+        );
+        write(&mut unit, &mut host, SCHEDULER + 0x108, 1);
+        write(
+            &mut unit,
+            &mut host,
+            SCHEDULER + LINE_GROUP_OUTPUT,
+            OUTPUT as u32,
+        );
+        write(&mut unit, &mut host, SCHEDULER + 4, 1 << 16);
+        write(&mut unit, &mut host, SCHEDULER + 4, 1 << 16 | 1);
+        advance(&mut unit, &mut host, 20);
+        for block in 0..LINE_GROUP_BLOCKS {
+            let at = OUTPUT + block * LINE_GROUP_BLOCK_BYTES;
+            let word = |offset: usize| {
+                u32::from_le_bytes(host.ram[at + offset..at + offset + 4].try_into().unwrap())
+            };
+            assert_eq!(word(0), 100);
+            assert!(host.ram[at + 4..at + 0x20].iter().all(|&byte| byte == 0));
+            assert!(host.ram[at + 0x20..at + 0x5c].iter().all(|&byte| byte == 0));
+            for sample in 0..LINE_GROUP_CURVE_SAMPLES {
+                let distance = sample as i32 - (LINE_GROUP_CURVE_SAMPLES / 2) as i32;
+                assert_eq!(
+                    word(0x5c + sample * 4),
+                    LINE_GROUP_CURVE_FLOOR + LINE_GROUP_CURVE_STEP * (distance * distance) as u32
+                );
+            }
+            assert!(
+                host.ram[at + 0x124..at + LINE_GROUP_BLOCK_BYTES]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
+        }
+        assert_eq!(unit.state.jobs, 2);
+        assert_eq!(unit.state.status, 1);
     }
 
     #[test]

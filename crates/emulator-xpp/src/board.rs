@@ -955,6 +955,9 @@ pub fn build(
                 if base == blocks::MOVIE_OUTPUT_BASE {
                     model = model.with_movie_output(blocks::MOVIE_OUTPUT)?;
                 }
+                if base == blocks::LINE_GROUP_BASE {
+                    model = model.with_work(blocks::Work::LineGroupCurves)?;
+                }
                 if let Some(work) = work {
                     let film = color.is_some();
                     let (profile, law, reads_color) = match work {
