@@ -137,6 +137,9 @@ pub struct BlockJob {
     pub stop: Option<(u64, u32)>,
     pub irq: u32,
     pub ticks: u64,
+    /// The start field is a write-one strobe that is not stored.
+    #[serde(default)]
+    pub strobe: bool,
 }
 /// Data a register block's job moves when it finishes, with the declared
 /// approximation [`crate::development::PROFILE`], or
@@ -945,6 +948,9 @@ pub fn build(
                         irq: j.irq,
                         ticks: j.ticks,
                     })?;
+                    if j.strobe {
+                        model = model.with_strobe_start()?;
+                    }
                 }
                 if base == blocks::MOVIE_OUTPUT_BASE {
                     model = model.with_movie_output(blocks::MOVIE_OUTPUT)?;

@@ -1579,6 +1579,10 @@ pub struct RegisterBlockJob {
     /// Bit that stops the block; it reads back clear once written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<RegisterIdleBits>,
+    /// The start field is a write-one strobe that is not stored: it reads
+    /// clear while the job runs and after it finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strobe: bool,
     /// Device ticks a job takes.
     pub ticks: u64,
 }

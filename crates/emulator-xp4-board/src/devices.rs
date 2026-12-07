@@ -1684,6 +1684,9 @@ impl Devices {
                 irq: j.irq,
                 ticks: j.ticks,
             })?;
+            if j.strobe {
+                model = model.with_strobe_start()?;
+            }
         }
         if block.audio_converter {
             model = model.with_work(fujimod_emulator_xpp::blocks::Work::Audio)?;

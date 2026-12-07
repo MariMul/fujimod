@@ -6734,6 +6734,10 @@
           ],
           "description": "Bit that stops the block; it reads back clear once written."
         },
+        "strobe": {
+          "description": "The start field is a write-one strobe that is not stored: it reads\nclear while the job runs and after it finishes.",
+          "type": "boolean"
+        },
         "ticks": {
           "description": "Device ticks a job takes.",
           "format": "uint64",

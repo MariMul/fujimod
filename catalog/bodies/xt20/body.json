@@ -141,6 +141,30 @@
                 "ticks": 20000
               },
               "basis": "Image-processing engine register block at 0xfffe0000 of the X-Processor Pro. The driver writes a command-list pointer to +0x10, two parameter pointers to +0x14/+0x18 and a per-job descriptor pointer to +0x1c, waits for +0x00 bit 16 (ready) and starts one job with bit 0. Completion clears bit 0 and raises interrupt 145; the stop path sets bit 4 of the reset/gate word 0xfff0a0c4 and polls bit 0 back to zero. The ready bit stays set. The command list is not decoded and no data moves: the model finishes the job after the declared ticks and writes nothing to guest memory, because the job and parameter registers name only input descriptors and the output block table is not part of the hardware interface. A status-less job holds its interrupt line for a short declared pulse so a level-configured controller samples it."
+            },
+            {
+              "base": 4294377472,
+              "size": 4096,
+              "idle_bits": [
+                {
+                  "offset": 0,
+                  "mask": 1
+                }
+              ],
+              "job": {
+                "start": {
+                  "offset": 4,
+                  "mask": 1
+                },
+                "status": {
+                  "offset": 264,
+                  "mask": 1
+                },
+                "irq_route": 123,
+                "ticks": 20000,
+                "strobe": true
+              },
+              "basis": "Line-group and 2D scheduler register block at 0xfff70000 of the X-Processor Pro. A reset sequence writes 0 to +0x00 and polls bit 0 until it reads set; +0x04 bit 16 enables the unit and a write of +0x04 bit 0 starts one group. The start field is a write-one strobe that is not stored, so it reads clear while the group runs and after it finishes; the stop path's read-modify-write of +0x04 therefore starts nothing. Completion sets +0x108 bit 0 and raises interrupt 123; the handler reads +0x108, writes 1 back to acknowledge it (which drops the line) and polls +0x00 again. The block receives its input and output block-set bases in +0x10 and +0x18, the source image pointer in +0x14 and a line count in +0x1c; +0x20..+0x4c carry the geometry fields, +0x54..+0xe0 thirty-six 12-byte area descriptors, +0xe4..+0xf0 four packed coefficient words, +0xf8/+0xfc filter fields, +0x100 a format word and +0x10c a run-mode word. Every other word is a register file that reads back its last write. No data moves: the block set is guest DRAM the model is handed but cannot compute, so a job finishes with declared neutral data and writes no guest memory. The real latency is not measured."
             }
           ],
           "h264_encoder": {

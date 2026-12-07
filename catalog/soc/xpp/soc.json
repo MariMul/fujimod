@@ -488,6 +488,13 @@
       "size": 4096,
       "kind": "imaging-controller",
       "clock_id": null
+    },
+    {
+      "id": "line-group-fff70000",
+      "base": 4294377472,
+      "size": 4096,
+      "kind": "imaging-controller",
+      "clock_id": null
     }
   ],
   "interrupts": [],

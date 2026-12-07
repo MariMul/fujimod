@@ -613,6 +613,9 @@ pub struct XppBlockJob {
     pub stop: Option<(u64, u32)>,
     pub irq: u32,
     pub ticks: u64,
+    /// The start field is a write-one strobe that is not stored.
+    #[serde(default)]
+    pub strobe: bool,
 }
 
 /// Frame law of a register block: (offset, mask) of the start and stopped

@@ -403,6 +403,9 @@ pub struct Block {
     idle: Vec<(u64, u32)>,
     frames: Option<Frames>,
     job: Option<Job>,
+    /// The job's start field is a write-one strobe that is not stored, so it
+    /// reads clear while the job runs and after it finishes.
+    strobe_start: bool,
     work: Option<Work>,
     movie: Option<MovieOutput>,
     /// Lines and the Y0 Y1 Cb Cr pixel pair of a uniform live-view image.
@@ -470,6 +473,7 @@ impl Block {
             idle,
             frames,
             job: None,
+            strobe_start: false,
             work: None,
             movie: None,
             image: None,
@@ -507,6 +511,17 @@ impl Block {
             return Err("Invalid X-Processor Pro register block job".into());
         }
         self.job = Some(job);
+        Ok(self)
+    }
+    /// The job's start field is a write-one strobe that is not stored. A job
+    /// with a status bit then leaves the start field reading clear while it
+    /// runs and after it finishes, so a later read-modify-write of the start
+    /// word (for example to clear an enable bit) cannot start it again.
+    pub fn with_strobe_start(mut self) -> Result<Self, String> {
+        if self.job.is_none() {
+            return Err("A start strobe needs a job".into());
+        }
+        self.strobe_start = true;
         Ok(self)
     }
     /// Scan the job's padded I420 frame to `output` when it finishes.
@@ -1206,11 +1221,19 @@ impl Device for Block {
                 }
             }
         }
-        match (self.offset(address, size), u32::try_from(value)) {
-            (Some(offset), Ok(0)) => {
+        let mut stored = u32::try_from(value).ok();
+        if let (Some(offset), Some(stored), Some(job)) =
+            (self.offset(address, size), stored.as_mut(), self.job)
+            && self.strobe_start
+            && job.start.0 == offset
+        {
+            *stored &= !job.start.1;
+        }
+        match (self.offset(address, size), stored) {
+            (Some(offset), Some(0)) => {
                 self.state.words.remove(&offset);
             }
-            (Some(offset), Ok(value)) => {
+            (Some(offset), Some(value)) => {
                 self.state.words.insert(offset, value);
             }
             _ => return cx.unmodeled(),
@@ -2087,6 +2110,83 @@ mod tests {
             engine.advance(&mut cx);
         }
         assert_eq!(h.irqs.last(), Some(&(145, false)));
+    }
+
+    #[test]
+    fn the_line_group_scheduler_polls_ready_starts_once_and_acks_on_its_status_word() {
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        // The 2D/line-group scheduler at 0xfff70000: +0x00 bit 0 reads ready
+        // after a zero write, +0x04 bit 16 enables the unit and bit 0 starts a
+        // group, and completion raises interrupt 123. The start bit clears when
+        // the group finishes, so the stop path's read-modify-write of +0x04
+        // cannot start a second group.
+        const SCHEDULER: u64 = 0xfff70000;
+        let mut unit = Block::new(SCHEDULER, 0x1000, vec![(0, 1)], None)
+            .unwrap()
+            .with_job(Job {
+                start: (4, 1),
+                status: Some((0x108, 1)),
+                stop: None,
+                irq: 123,
+                ticks: 10,
+            })
+            .unwrap()
+            .with_strobe_start()
+            .unwrap();
+        let mut h = RecordingHost {
+            ram: vec![0; 0x1000],
+            ..Default::default()
+        };
+        fn access(unit: &mut Block, h: &mut RecordingHost, address: u64, value: u32) {
+            let mut cx = Cx::new(h, 0, 0, 0);
+            unit.write(&mut cx, address, 4, value.into());
+            assert_eq!(cx.refusal(), None);
+        }
+        fn word(unit: &mut Block, h: &mut RecordingHost, address: u64) -> u64 {
+            unit.read(&mut Cx::new(h, 0, 0, 0), address, 4)
+        }
+        // Reset: write 0 to +0x00, then the ready bit reads set.
+        access(&mut unit, &mut h, SCHEDULER, 0);
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER), 1);
+        // The geometry and descriptor words read back their last write.
+        for offset in [0x10u64, 0x14, 0x18, 0x1c, 0x20, 0xf8, 0x100, 0x10c] {
+            access(&mut unit, &mut h, SCHEDULER + offset, 0x1000_0000 + offset as u32);
+            assert_eq!(
+                word(&mut unit, &mut h, SCHEDULER + offset),
+                u64::from(0x1000_0000 + offset as u32)
+            );
+        }
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER + 0x108), 0);
+        // Enable, then start one group. The start bit is a strobe and never
+        // reads back.
+        access(&mut unit, &mut h, SCHEDULER + 4, 1 << 16);
+        access(&mut unit, &mut h, SCHEDULER + 4, 1 << 16 | 1);
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER + 4), 1 << 16);
+        assert_eq!(unit.next_deadline(0), Some(10));
+        h.now = 10;
+        {
+            let mut cx = Cx::new(&mut h, 0, 0, 0);
+            unit.advance(&mut cx);
+        }
+        // Completion sets the status word, keeps the enable bit and holds
+        // interrupt 123 until the handler writes the status word.
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER + 4), 1 << 16);
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER + 0x108), 1);
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER), 1);
+        assert_eq!(h.irqs, vec![(123, true)]);
+        assert_eq!(unit.next_deadline(10), None);
+        access(&mut unit, &mut h, SCHEDULER + 0x108, 1);
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER + 0x108), 0);
+        assert_eq!(h.irqs, vec![(123, true), (123, false)]);
+        // A stop removes the enable bit; the start strobe is already clear,
+        // so the same read-modify-write starts nothing.
+        access(&mut unit, &mut h, SCHEDULER + 4, 0);
+        assert_eq!(word(&mut unit, &mut h, SCHEDULER + 4), 0);
+        assert_eq!(unit.next_deadline(20), None);
+        // A later start still works.
+        access(&mut unit, &mut h, SCHEDULER + 4, 1 << 16);
+        access(&mut unit, &mut h, SCHEDULER + 4, 1 << 16 | 1);
+        assert_eq!(unit.next_deadline(20), Some(20));
     }
 
     #[test]

@@ -543,6 +543,7 @@ fn nodes(
         model["job"] = json!(block.job.as_ref().map(|job| json!({
             "start": bits(&job.start), "status": job.status.as_ref().map(bits),
             "stop": job.stop.as_ref().map(bits), "irq": job.irq_route, "ticks": job.ticks,
+            "strobe": job.strobe,
         })));
         model["fixed"] = json!(
             block
