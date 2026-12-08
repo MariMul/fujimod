@@ -48,6 +48,24 @@
           }
         },
         {
+          "block_id": "video-codec",
+          "device": {
+            "model": "register_block",
+            "idle_bits": [],
+            "commands": [
+              {
+                "mask": 32768,
+                "state": 32768,
+                "status": 1276,
+                "value": 4096,
+                "word": 1276
+              }
+            ],
+            "basis": "Video codec window of X-T20 2.11 at 0xfffcc000, run by the segment 6 library 0x1554xxx..0x1556xxx, declared only as far as the playback entry needs it. The movie playback entry writes the start/event word +0xc00 (0x1556390 builds bits 8..15 from a six-byte buffer; the entry writes 0x800, later 0x4000), polls a state field at +0xc20, programs window words at +0x400..+0x41c and control words at +0x424/+0x428/+0x42c, acks +0xc30 with 0xff00, enables interrupts at +0xc24 with 0x6e00, then writes 0x1000 to +0x4fc and waits for that word's bit-15 field: 0x15562e0 maps its six-byte buffer's byte 6 to bit 15, 0x1556338 reads the word back, and the loop at 0x1555680 (0x15556ac) tests that byte. The declared command answers the wait: writing 0x1000 to +0x4fc sets mask 0x8000 to 0x8000. Words keep their last write and read 0 before one. The block does not decode, does not raise the completion interrupt (codec source 0x3e, GIC line 137), and declares no reset or idle bit. Graph-emulator basis: with this command the stock playback entry leaves screen 0x14e, draws its movie page and reports a read error where the decoded picture would be; without it the entry stops at the unowned 0xfffccc00 write. Window size 0x1000: the highest word the library references is +0xd8c.",
+            "order": 1002
+          }
+        },
+        {
           "block_id": "h264-encoder",
           "device": {
             "model": "h264_encoder",
