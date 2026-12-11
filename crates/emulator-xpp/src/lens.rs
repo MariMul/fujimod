@@ -83,6 +83,10 @@ const DATA_PAGE_BYTES: usize = 0x800;
 const MOVES: [u32; 2] = [0x40, 0x56];
 /// The focus drive: its data field is the commanded optical position.
 const FOCUS_DRIVE: u32 = 0x56;
+/// Board ticks in one millisecond at the declared 48 MHz timer rate (the
+/// 10 ms system tick reloads 480000 ticks): the timebase the focus model
+/// counts by default. A run configuration may declare another rate.
+pub const BOARD_TICKS_PER_MS: u64 = 48_000;
 
 fn checksum(word: u32) -> u32 {
     ([7, 12, 17, 22, 27]
@@ -188,6 +192,13 @@ struct Line {
     /// checkpoint, so stock checkpoints keep their exact bytes.
     #[serde(default, skip_serializing_if = "actuator_is_inert")]
     actuator: FocusActuator,
+    /// Snapshot of the shared coupled AF twin, materialised only while
+    /// serialising: the port's `Arc` stays authoritative in memory and this
+    /// field is stripped again on restore. A twin still at its default is
+    /// left out, so stock checkpoints keep their exact bytes and payloads
+    /// written before the twin existed still decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    twin: Option<AfTwin>,
 }
 
 /// Whether the element was never configured or moved: nothing to serialise.
@@ -203,7 +214,8 @@ fn actuator_is_inert(actuator: &FocusActuator) -> bool {
 /// - a commanded destination moves the position at `slew_steps_per_ms`
 ///   encoder steps per millisecond;
 /// - `ticks_per_ms` states how many board ticks the model counts as a
-///   millisecond (declared, because board ticks are instruction-derived);
+///   millisecond: by default the declared 48 MHz board timebase
+///   ([`BOARD_TICKS_PER_MS`]), or the rate a run configuration declares;
 /// - every direction reversal first spends `backlash_steps` of travel in the
 ///   gear play, during which the encoder reports motion but the element stays,
 ///   so the element settles up to `backlash_steps` short of the destination;
@@ -237,6 +249,11 @@ pub struct FocusActuator {
     slack_steps: i32,
     /// Tick of the last command or step, the reference for the slew rate.
     last_tick: u64,
+    /// Fractional slew progress carried between [`FocusActuator::advance`]
+    /// calls, as a numerator over `ticks_per_ms`: the `slew * ticks` product
+    /// not yet worth a whole step. Serialised, so a checkpoint taken
+    /// mid-slew resumes with the fraction intact.
+    step_remainder: u64,
 }
 impl Default for FocusActuator {
     fn default() -> Self {
@@ -249,11 +266,12 @@ impl Default for FocusActuator {
             slew_steps_per_ms: 15,
             backlash_steps: 0,
             last_dir: 0,
-            ticks_per_ms: 1,
+            ticks_per_ms: BOARD_TICKS_PER_MS,
             min_move_ticks: 1,
             max_move_ticks: 1_000_000,
             slack_steps: 0,
             last_tick: 0,
+            step_remainder: 0,
         }
     }
 }
@@ -263,6 +281,7 @@ impl FocusActuator {
     pub fn drive(&mut self, target: i32, now: u64) -> u64 {
         self.target_pos = target.clamp(self.min_pos, self.max_pos);
         self.last_tick = now;
+        self.step_remainder = 0;
         let delta = u64::from(self.target_pos.abs_diff(self.reported_pos));
         let slew = u64::from(self.slew_steps_per_ms.max(1));
         let ticks = delta
@@ -276,7 +295,9 @@ impl FocusActuator {
         self.reported_pos != self.target_pos
     }
     /// Move the encoder and the element toward the destination for the time
-    /// since the last step.
+    /// since the last step. The fractional step progress is carried in
+    /// `step_remainder`, so the distance moved depends only on the total
+    /// elapsed ticks, never on how finely the calls are subdivided.
     pub fn advance(&mut self, now: u64) {
         let elapsed = now.saturating_sub(self.last_tick);
         if elapsed == 0 {
@@ -287,9 +308,12 @@ impl FocusActuator {
         if remaining == 0 {
             return;
         }
-        let steps = i64::from(self.slew_steps_per_ms.max(1)) * elapsed as i64
-            / self.ticks_per_ms.max(1) as i64;
-        if steps <= 0 {
+        let ticks_per_ms = u128::from(self.ticks_per_ms.max(1));
+        let total = u128::from(self.step_remainder)
+            + u128::from(self.slew_steps_per_ms.max(1)) * u128::from(elapsed);
+        let steps = total / ticks_per_ms;
+        self.step_remainder = (total % ticks_per_ms) as u64;
+        if steps == 0 {
             return;
         }
         let dir: i8 = if remaining > 0 { 1 } else { -1 };
@@ -297,18 +321,24 @@ impl FocusActuator {
             self.slack_steps = self.backlash_steps.max(0);
         }
         self.last_dir = dir;
-        let travel = steps.min(remaining.abs());
+        let travel = steps.min(u128::from(remaining.unsigned_abs())) as i64;
         let through_play = travel.min(i64::from(self.slack_steps));
         self.slack_steps -= through_play as i32;
         self.reported_pos += (i64::from(dir) * travel) as i32;
         self.actual_pos += (i64::from(dir) * (travel - through_play)) as i32;
         self.reported_pos = self.reported_pos.clamp(self.min_pos, self.max_pos);
         self.actual_pos = self.actual_pos.clamp(self.min_pos, self.max_pos);
+        if travel == remaining.abs() {
+            // The move is complete; leftover fraction spends on nothing.
+            self.step_remainder = 0;
+        }
     }
-    /// The tick at which the next step is due while the element moves.
+    /// The tick at which the next step is due while the element moves: the
+    /// remaining fraction of a step, at the declared slew rate.
     pub fn next_step(&self, now: u64) -> u64 {
         let slew = u64::from(self.slew_steps_per_ms.max(1));
-        let ticks = self.ticks_per_ms.max(1).div_ceil(slew).max(1);
+        let missing = self.ticks_per_ms.max(1).saturating_sub(self.step_remainder);
+        let ticks = missing.div_ceil(slew).max(1);
         self.last_tick
             .saturating_add(ticks)
             .max(now.saturating_add(1))
@@ -458,6 +488,30 @@ impl LensPort {
     }
     fn twin_enabled(&self) -> bool {
         self.twin.lock().is_ok_and(|twin| twin.enabled)
+    }
+    /// The twin state a checkpoint carries: the full shared state, or
+    /// nothing while it is still at its default.
+    fn twin_snapshot(&self) -> Result<Option<AfTwin>, String> {
+        let twin = self.twin.lock().map_err(|_| "AF twin state poisoned")?;
+        Ok(if twin.is_default() {
+            None
+        } else {
+            Some(twin.clone())
+        })
+    }
+    /// The line as serialised, with the twin snapshot materialised in it.
+    fn line_with_twin(&self) -> Result<Line, String> {
+        let mut line = self.line.clone();
+        line.twin = self.twin_snapshot()?;
+        Ok(line)
+    }
+    /// Write a restored snapshot back inside the shared twin, so handles
+    /// other devices hold keep sharing the same instance. A payload without
+    /// a snapshot restores the default twin.
+    fn install_twin_snapshot(&self, snapshot: &Option<AfTwin>) -> Result<(), String> {
+        let mut twin = self.twin.lock().map_err(|_| "AF twin state poisoned")?;
+        *twin = snapshot.clone().unwrap_or_default();
+        Ok(())
     }
     /// Advance the optical element by the elapsed ticks while it moves.
     fn advance_actuator(&mut self, now: u64) {
@@ -769,7 +823,7 @@ impl Device for LensPort {
         json!({
             "port": self.port.save(),
             "link": &*self.link.lock().unwrap(),
-            "line": self.line,
+            "line": self.line_with_twin().expect("AF twin state poisoned"),
         })
     }
     fn diagnostic_state(&self) -> Value {
@@ -785,22 +839,24 @@ impl Device for LensPort {
     fn restore(&mut self, value: &Value) -> Result<(), String> {
         let link: Link =
             serde_json::from_value(value["link"].clone()).map_err(|e| e.to_string())?;
-        let line: Line =
+        let mut line: Line =
             serde_json::from_value(value["line"].clone()).map_err(|e| e.to_string())?;
         self.check(&link, &line)?;
         self.port.restore(&value["port"])?;
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
+        let snapshot = line.twin.take();
         self.line = line;
-        self.publish_position();
+        self.install_twin_snapshot(&snapshot)?;
         Ok(())
     }
     /// The port is a child; the link shared with the PL330 source is restored
     /// in place.
     fn checkpoint(&self) -> Result<fujimod_emulator_devices::checkpoint::Checkpoint, String> {
         let link = self.link.lock().map_err(|_| "Lens link poisoned")?;
+        let line = self.line_with_twin()?;
         Ok(fujimod_emulator_devices::checkpoint::Checkpoint::encode(
             self.name(),
-            &(&*link, &self.line),
+            &(&*link, &line),
         )?
         .with_children(vec![self.port.checkpoint()?]))
     }
@@ -820,11 +876,12 @@ impl Device for LensPort {
         saved: &fujimod_emulator_devices::checkpoint::Checkpoint,
     ) -> Result<(), String> {
         self.validate_checkpoint(saved)?;
-        let (link, line): (Link, Line) = saved.decode(self.name())?;
+        let (link, mut line): (Link, Line) = saved.decode(self.name())?;
         self.port.restore_checkpoint(&saved.children()[0])?;
         *self.link.lock().map_err(|_| "Lens link poisoned")? = link;
+        let snapshot = line.twin.take();
         self.line = line;
-        self.publish_position();
+        self.install_twin_snapshot(&snapshot)?;
         Ok(())
     }
     fn fingerprint(&self) -> Result<Value, String> {
@@ -1064,6 +1121,8 @@ mod tests {
         let (mut lens, pins) = lens();
         let mut h = TestHost::new();
         lens.configure_af_twin(true, 300, 100.0, 15, 12);
+        // This timeline counts one tick per millisecond, not the board rate.
+        lens.line.actuator.ticks_per_ms = 1;
         power_on(&mut lens, &mut h, &pins);
         // 300 steps at 15 steps per tick: twenty ticks. The element starts at
         // rest, so the first move spends no direction-reversal play.
@@ -1100,6 +1159,8 @@ mod tests {
         let (mut lens, pins) = lens();
         let mut h = TestHost::new();
         lens.configure_af_twin(true, 300, 100.0, 15, 12);
+        // This timeline counts one tick per millisecond, not the board rate.
+        lens.line.actuator.ticks_per_ms = 1;
         power_on(&mut lens, &mut h, &pins);
         focus(&mut lens, &mut h, 300);
         advance(&mut lens, &mut h, 1120);
@@ -1136,6 +1197,8 @@ mod tests {
         let mut h = TestHost::new();
         // 640 steps of focus error at 64 steps per phase bin: ten bins.
         lens.configure_af_twin(true, 640, 64.0, 15, 0);
+        // This timeline counts one tick per millisecond, not the board rate.
+        lens.line.actuator.ticks_per_ms = 1;
         let twin = lens.twin.clone();
         power_on(&mut lens, &mut h, &pins);
         let mut unit = Block::new(LINE_GROUP_BASE, 0x1000, vec![(0, 1)], None)
@@ -1192,6 +1255,115 @@ mod tests {
         let state = lens.diagnostic_state();
         assert_eq!(state["twin"]["enabled"].as_bool(), Some(true));
         assert_eq!(state["twin"]["pdaf_jobs"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn a_checkpoint_restores_the_shared_twin_state() {
+        use crate::af_twin::{BIN_Q8, PdafCurveConfig, SecondaryMinimum};
+        let (mut lens, _) = lens();
+        lens.configure_af_twin(true, 640, 64.0, 15, 0);
+        {
+            let mut twin = lens.twin.lock().unwrap();
+            twin.curve.noise_amp = 7;
+            twin.curve.noise_seed = 42;
+            twin.curve.secondary = Some(SecondaryMinimum {
+                shift_q8: 10 * BIN_Q8,
+                depth: 500,
+                width_bins: 2,
+            });
+            twin.pdaf_jobs = 3;
+        }
+        let shared = lens.twin.clone();
+        let saved = lens.checkpoint().unwrap();
+        let saved_json = lens.save();
+        lens.configure_af_twin(true, 1280, 32.0, 15, 0);
+        lens.twin.lock().unwrap().curve = PdafCurveConfig::default();
+        assert_eq!(lens.twin.lock().unwrap().subject_pos, 1280);
+        lens.restore_checkpoint(&saved).unwrap();
+        // The contents move; the shared handle the scheduler holds does not.
+        assert!(Arc::ptr_eq(&shared, &lens.twin));
+        {
+            let twin = lens.twin.lock().unwrap();
+            assert_eq!(twin.subject_pos, 640);
+            assert_eq!(twin.steps_per_bin, 64.0);
+            assert!(twin.enabled);
+            assert_eq!(twin.curve.noise_amp, 7);
+            assert_eq!(twin.curve.noise_seed, 42);
+            assert_eq!(
+                twin.curve.secondary.as_ref().map(|s| s.depth),
+                Some(500)
+            );
+            assert_eq!(twin.pdaf_jobs, 3);
+        }
+        // A fresh port restores the same twin state.
+        let (mut fresh, _) = self::lens();
+        fresh.restore_checkpoint(&saved).unwrap();
+        assert_eq!(fresh.twin.lock().unwrap().subject_pos, 640);
+        assert_eq!(fresh.twin.lock().unwrap().curve.noise_seed, 42);
+        // The JSON save/restore path carries the twin the same way.
+        lens.twin.lock().unwrap().subject_pos = 999;
+        lens.restore(&saved_json).unwrap();
+        assert_eq!(lens.twin.lock().unwrap().subject_pos, 640);
+        assert_eq!(lens.twin.lock().unwrap().curve.noise_seed, 42);
+    }
+
+    #[test]
+    fn the_default_actuator_uses_the_48_megahertz_board_timebase() {
+        assert_eq!(FocusActuator::default().ticks_per_ms, 48_000);
+    }
+
+    #[test]
+    fn advancing_in_fine_steps_moves_the_same_distance_as_one_advance() {
+        fn actuator() -> FocusActuator {
+            FocusActuator {
+                ticks_per_ms: 48_000,
+                slew_steps_per_ms: 15,
+                ..FocusActuator::default()
+            }
+        }
+        let mut coarse = actuator();
+        coarse.drive(15, 0);
+        coarse.advance(48_000);
+        assert_eq!(coarse.reported_pos, 15);
+        assert_eq!(coarse.actual_pos, 15);
+        let mut fine = actuator();
+        fine.drive(15, 0);
+        for step in 1..=48 {
+            fine.advance(step * 1_000);
+        }
+        assert_eq!(fine.reported_pos, 15);
+        assert_eq!(fine.actual_pos, 15);
+        let mut finest = actuator();
+        finest.drive(15, 0);
+        for tick in 1..=48_000 {
+            finest.advance(tick);
+        }
+        assert_eq!(finest.reported_pos, 15);
+        assert_eq!(finest.actual_pos, 15);
+        assert_eq!(finest, coarse);
+    }
+
+    #[test]
+    fn a_checkpoint_mid_slew_keeps_the_fractional_step_progress() {
+        let mut actuator = FocusActuator {
+            ticks_per_ms: 48_000,
+            slew_steps_per_ms: 15,
+            ..FocusActuator::default()
+        };
+        actuator.drive(1_000, 0);
+        for step in 1..=24 {
+            actuator.advance(step * 1_000);
+        }
+        // 24,000 ticks at 15 steps per millisecond is seven and a half steps.
+        assert_eq!(actuator.reported_pos, 7);
+        let mut restored: FocusActuator =
+            serde_json::from_value(serde_json::to_value(&actuator).unwrap()).unwrap();
+        for step in 25..=48 {
+            actuator.advance(step * 1_000);
+            restored.advance(step * 1_000);
+        }
+        assert_eq!(actuator.reported_pos, 15);
+        assert_eq!(restored, actuator);
     }
 
     #[test]

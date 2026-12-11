@@ -160,6 +160,11 @@ impl Default for AfTwin {
     }
 }
 impl AfTwin {
+    /// Whether the twin is still at its declared default and carries
+    /// nothing a checkpoint must save.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
     /// The minimum position of the next curve set, in Q8 bins: the configured
     /// shift while the coupling is off, and the phase error while it is on.
     pub fn phase_shift_q8(&self) -> i32 {
