@@ -189,6 +189,79 @@ pub struct Job {
 pub struct MovieOutput {
     pub output: usize,
 }
+/// X-T20 2.11 merge engine at [`MERGE_BASE`]: a job that blends its
+/// programmed input planes into the output plane when it finishes
+/// (see [`merge_decode`] for the register law; the blend formula is
+/// an assumption, marked there).
+#[derive(Clone, Copy, Debug)]
+pub struct Merge;
+/// X-T20 2.11 merge engine register window (multiple-exposure merge,
+/// driver 0x155c148..0x155e158 in section 6).
+pub const MERGE_BASE: u64 = 0xfffd_2000;
+const MERGE_MODE: u64 = 0x008;
+const MERGE_DIMS: u64 = 0x044;
+const MERGE_WEIGHT: u64 = 0x054;
+const MERGE_OUTPUT: u64 = 0x03c;
+/// A merge job decodes the stock multiple-exposure register file:
+/// input count in the mode pack (+0x08 bits 6..4), per-input
+/// (address, width) word pairs at +0x10..+0x34, output pair at
+/// +0x3c/+0x40, dimensions (width low 14 bits, height bits 16..29)
+/// at +0x44, and one weight per input of a two-input job in +0x54
+/// (bits 9..0 the first input, bits 25..16 the second; stock writes
+/// 0x00800080) — all measured from the stock job's register writes on
+/// the graph board (2026-12-13). The blend formula itself is an
+/// assumption: out = (w0*in0 + w1*in1 + 128) >> 8, saturated, with
+/// 0x100 as unity. The hardware's arithmetic per mode byte is not
+/// decoded yet; the stock weights 0x80/0x80 give the plain average.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MergeJob {
+    pub inputs: [u64; 5],
+    pub count: u32,
+    pub output: u64,
+    pub width: u64,
+    pub height: u64,
+    pub weights: [u32; 2],
+}
+/// Decode a merge job from a register file; `None` for jobs this model
+/// completes without computing (fewer than two inputs, no output, or
+/// no dimensions).
+pub fn merge_decode(words: &BTreeMap<u64, u32>) -> Option<MergeJob> {
+    let word = |o: u64| words.get(&o).copied().unwrap_or(0);
+    let count = (word(MERGE_MODE) >> 4) & 7;
+    if !(2..=5).contains(&count) {
+        return None;
+    }
+    let mut inputs = [0u64; 5];
+    for (i, slot) in inputs.iter_mut().enumerate().take(count as usize) {
+        *slot = u64::from(word(0x10 + 8 * i as u64));
+        if *slot == 0 {
+            return None;
+        }
+    }
+    let dims = word(MERGE_DIMS);
+    let width = u64::from(dims & 0x3fff);
+    let height = u64::from((dims >> 16) & 0x3fff);
+    let output = u64::from(word(MERGE_OUTPUT));
+    if width == 0 || height == 0 || output == 0 {
+        return None;
+    }
+    let packed = word(MERGE_WEIGHT);
+    let weights = [packed & 0x3ff, (packed >> 16) & 0x3ff];
+    Some(MergeJob {
+        inputs,
+        count,
+        output,
+        width,
+        height,
+        weights,
+    })
+}
+/// One blended byte: each input scaled by its weight (0x100 = unity),
+/// summed, rounded and saturated.
+pub fn merge_blend(weights: [u32; 2], first: u8, second: u8) -> u8 {
+    let sum = weights[0] * u32::from(first) + weights[1] * u32::from(second) + 128;
+    (sum >> 8).min(255) as u8
+}
 /// X-T20 2.11 playback display engine register window.
 pub const MOVIE_OUTPUT_BASE: u64 = 0xfffd_5000;
 /// Host output index of the movie display, separate from the panel OSD output.
@@ -385,6 +458,9 @@ struct State {
     audio_converted: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     audio_skipped: u64,
+    /// Merge jobs completed without computing (other modes/geometries).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    merge_skipped: u64,
 }
 const BUFFER: u64 = 0xc0;
 const WIDTH: u64 = 0xc4;
@@ -403,6 +479,7 @@ pub struct Block {
     job: Option<Job>,
     work: Option<Work>,
     movie: Option<MovieOutput>,
+    merge: Option<Merge>,
     /// Lines and the Y0 Y1 Cb Cr pixel pair of a uniform live-view image.
     image: Option<(u32, Picture)>,
     /// (offset, value) of words that read a fixed value whatever is written.
@@ -480,6 +557,7 @@ impl Block {
             job: None,
             work: None,
             movie: None,
+            merge: None,
             image: None,
             fixed: Vec::new(),
             commands: Vec::new(),
@@ -525,6 +603,20 @@ impl Block {
             return Err("Invalid X-Processor Pro movie output".into());
         }
         self.movie = Some(MovieOutput { output });
+        Ok(self)
+    }
+    /// Blend the programmed planes when a job finishes.
+    pub fn with_merge(mut self) -> Result<Self, String> {
+        if self.job.is_none() {
+            return Err("Invalid X-Processor Pro merge engine".into());
+        }
+        // The driver polls +0x98 bits 18 and 2 both before starting a job
+        // (flags path 0x155be24: the device must report ready) and in
+        // cleanup after it (0x155bf40). Seed them set at idle; completion
+        // is the level IRQ, dropped when the handler writes +0x9c bit 0
+        // (see write()).
+        self.state.status |= (1 << 18) | 4;
+        self.merge = Some(Merge);
         Ok(self)
     }
     /// Data the job moves when it finishes.
@@ -1245,6 +1337,39 @@ impl Block {
         self.state.words.get(&offset).copied().unwrap_or(0) & !self.stopped_mask(offset) | idle
     }
     /// Publish the movie engine's padded I420 frame as one host scanout.
+    /// Finish a merge job: blend the programmed input planes into the
+    /// output plane in emulated RAM (chunked, so an output aliasing an
+    /// input is safe). Jobs the decode refuses complete uncomputed
+    /// and are counted in `merge_skipped`.
+    fn run_merge(&mut self, cx: &mut Cx<'_>) -> Result<(), String> {
+        let Some(job) = merge_decode(&self.state.words) else {
+            self.state.merge_skipped += 1;
+            return Ok(());
+        };
+        let bytes = (job.width * job.height * 2) as usize;
+        const CHUNK: usize = 1 << 20;
+        for start in (0..bytes).step_by(CHUNK) {
+            let len = CHUNK.min(bytes - start);
+            let mut planes = Vec::with_capacity(job.count as usize);
+            for &addr in job.inputs.iter().take(job.count as usize) {
+                planes.push(cx.ram_bytes(addr + start as u64, len)?);
+            }
+            let mut out = vec![0u8; len];
+            if job.count == 2 {
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = merge_blend(job.weights, planes[0][i], planes[1][i]);
+                }
+            } else {
+                let count = job.count;
+                for (i, byte) in out.iter_mut().enumerate() {
+                    let sum: u32 = planes.iter().map(|p| u32::from(p[i])).sum();
+                    *byte = ((sum + count / 2) / count) as u8;
+                }
+            }
+            cx.ram_write(job.output + start as u64, &out)?;
+        }
+        Ok(())
+    }
     fn scan_movie(&mut self, cx: &mut Cx<'_>, movie: MovieOutput) -> Result<(), String> {
         let word = |offset| self.state.words.get(&offset).copied().unwrap_or(0);
         let width = u64::from(word(MOVIE_WIDTH));
@@ -1334,6 +1459,13 @@ impl Device for Block {
                 self.state.status = 0;
                 cx.set_irq(job.irq, false);
             }
+            // Merge engine: the handler acknowledges by writing +0x9c
+            // bit 0 (setter 0x155d03c via 0x155b628 in handler 0x155b6fc);
+            // drop the level IRQ there. The status bits stay set for the
+            // cleanup poll.
+            if self.merge.is_some() && offset == 0x9c && value & 1 != 0 {
+                cx.set_irq(job.irq, false);
+            }
             if job.status.is_some_and(|s| s.0 == offset) {
                 self.state.status &= !value;
                 if self.state.status == 0 {
@@ -1398,6 +1530,11 @@ impl Device for Block {
                 }
                 if let Some(movie) = self.movie
                     && let Err(e) = self.scan_movie(cx, movie)
+                {
+                    return cx.fail(e);
+                }
+                if self.merge.is_some()
+                    && let Err(e) = self.run_merge(cx)
                 {
                     return cx.fail(e);
                 }
@@ -1636,6 +1773,46 @@ mod tests {
             read(&mut pipeline, &mut h, 0xfffd4088) & (1 << 16 | 1),
             1 << 16 | 1
         );
+    }
+
+    #[test]
+    fn merge_decodes_the_stock_job_and_blends() {
+        // The stock two-frame ME register file, measured on the graph
+        // board (2026-12-13): mode pack 0x23 (count 2 in bits 6..4),
+        // inputs (0x80000000, 0x1770) and (0x82dca000, 0x1770), output
+        // (0x82dca000, 0x1770), dims (4000<<16)|6000, weights 0x80/0x80 in
+        // +0x54 (bits 9..0, 25..16), flags +0x90/+0x94 as written by submit.
+        let mut words = BTreeMap::new();
+        for (offset, value) in [
+            (MERGE_MODE, 0x23),
+            (0x10, 0x8000_0000),
+            (0x14, 0x1770),
+            (0x18, 0x82dc_a000),
+            (0x1c, 0x1770),
+            (MERGE_OUTPUT, 0x82dc_a000),
+            (0x40, 0x1770),
+            (MERGE_DIMS, 0x0fa0_1770),
+            (MERGE_WEIGHT, 0x800_080),
+        ] {
+            words.insert(offset, value);
+        }
+        let job = merge_decode(&words).expect("stock job decodes");
+        assert_eq!(job.count, 2);
+        assert_eq!(job.inputs[0], 0x8000_0000);
+        assert_eq!(job.inputs[1], 0x82dc_a000);
+        assert_eq!(job.output, 0x82dc_a000);
+        assert_eq!((job.width, job.height), (6000, 4000));
+        assert_eq!(job.weights, [0x80, 0x80]);
+        // The assumed blend: 0x80/0x80 averages, 0x100 is unity, sums saturate.
+        assert_eq!(merge_blend([0x80, 0x80], 10, 20), 15);
+        assert_eq!(merge_blend([0x80, 0x80], 0, 255), 128);
+        assert_eq!(merge_blend([0, 0x100], 10, 20), 20);
+        assert_eq!(merge_blend([0x100, 0], 10, 20), 10);
+        assert_eq!(merge_blend([0xab, 0x55], 30, 90), 50);
+        assert_eq!(merge_blend([0x100, 0x100], 200, 100), 255);
+        // One input is not a merge job.
+        words.insert(MERGE_MODE, 0x10);
+        assert!(merge_decode(&words).is_none());
     }
 
     #[test]
