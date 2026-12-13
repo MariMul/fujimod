@@ -202,6 +202,8 @@ const MERGE_MODE: u64 = 0x008;
 const MERGE_DIMS: u64 = 0x044;
 const MERGE_WEIGHT: u64 = 0x054;
 const MERGE_OUTPUT: u64 = 0x03c;
+const MERGE_STATUS: u64 = 0x098;
+const MERGE_STATUS_MASK: u32 = (1 << 18) | 4;
 /// A merge job decodes the stock multiple-exposure register file:
 /// input count in the mode pack (+0x08 bits 6..4), per-input
 /// (address, width) word pairs at +0x10..+0x34, output pair at
@@ -612,10 +614,10 @@ impl Block {
         }
         // The driver polls +0x98 bits 18 and 2 both before starting a job
         // (flags path 0x155be24: the device must report ready) and in
-        // cleanup after it (0x155bf40). Seed them set at idle; completion
-        // is the level IRQ, dropped when the handler writes +0x9c bit 0
+        // cleanup after it (0x155bf40): read_word() reports them set
+        // whenever no job is due, clear while one runs. Completion is
+        // the level IRQ, dropped when the handler writes +0x9c bit 0
         // (see write()).
-        self.state.status |= (1 << 18) | 4;
         self.merge = Some(Merge);
         Ok(self)
     }
@@ -1317,6 +1319,17 @@ impl Block {
     fn read_word(&self, offset: u64) -> u32 {
         if let Some(&(_, value)) = self.fixed.iter().find(|(o, _)| *o == offset) {
             return value;
+        }
+        if self.merge.is_some() && offset == MERGE_STATUS {
+            // Completion bits read set only while no job is due (the
+            // driver's pre-start and cleanup polls both wait on them).
+            let written = self.state.words.get(&offset).copied().unwrap_or(0);
+            return written & !MERGE_STATUS_MASK
+                | if self.state.due.is_some() {
+                    0
+                } else {
+                    MERGE_STATUS_MASK
+                };
         }
         let mut idle = self
             .idle
