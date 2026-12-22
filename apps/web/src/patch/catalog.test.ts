@@ -40,7 +40,7 @@ const xppCardFiles = [
     asset: 'FFBOOT.BIN',
     sha256: 'd'.repeat(64),
     bytes: 4096,
-    firmware: 'xt20-211',
+    processor: 'X-Processor Pro',
   },
   {
     path: 'FFSYS.BIN',
@@ -54,7 +54,7 @@ const xppCardFiles = [
     asset: 'FFAUTO.BIN',
     sha256: 'f'.repeat(64),
     bytes: 2048,
-    firmware: 'xt20-211',
+    processor: 'X-Processor Pro',
   },
 ];
 function index(firmwares: unknown[], patches: Record<string, string> = {}) {

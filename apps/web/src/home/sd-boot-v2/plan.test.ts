@@ -73,12 +73,12 @@ test('the checklist lists cameras whose processor has complete SD boot files, mo
   expect(releaseCameras([release('x70-110', 3, digest('a'))], catalog, [])).toEqual([]);
 });
 
-test('X-Processor Pro cameras need their own firmware-scoped SD boot files', () => {
+test('X-Processor Pro cameras need shared processor boot files and firmware-scoped FFSYS.BIN', () => {
   const catalog = [{ sha256: digest('a'), processor: 'X-Processor Pro' }] as Firmware[];
   const releaseCard = [
-    firmwareFile('FFBOOT.BIN', digest('1'), 'xt20-211'),
+    file('FFBOOT.BIN', digest('1'), 'X-Processor Pro'),
+    file('FFAUTO.BIN', digest('3'), 'X-Processor Pro'),
     firmwareFile('FFSYS.BIN', digest('2'), 'xt20-211'),
-    firmwareFile('FFAUTO.BIN', digest('3'), 'xt20-211'),
   ];
   const releases = [release('xt20-211', 4, digest('a'))];
   expect(releaseCameras(releases, catalog, releaseCard).map((entry) => entry.id)).toEqual([
@@ -92,13 +92,28 @@ test('X-Processor Pro cameras need their own firmware-scoped SD boot files', () 
         releaseCard.filter((entry) => entry.path !== name),
       ),
     ).toEqual([]);
+  // Firmware-scoped FFBOOT.BIN/FFAUTO.BIN and processor-scoped FFSYS.BIN do not satisfy XPP lookup.
+  expect(
+    releaseCameras(releases, catalog, [
+      firmwareFile('FFBOOT.BIN', digest('1'), 'xt20-211'),
+      firmwareFile('FFAUTO.BIN', digest('3'), 'xt20-211'),
+      firmwareFile('FFSYS.BIN', digest('2'), 'xt20-211'),
+    ]),
+  ).toEqual([]);
+  expect(
+    releaseCameras(releases, catalog, [
+      file('FFBOOT.BIN', digest('1'), 'X-Processor Pro'),
+      file('FFAUTO.BIN', digest('3'), 'X-Processor Pro'),
+      file('FFSYS.BIN', digest('2'), 'X-Processor Pro'),
+    ]),
+  ).toEqual([]);
 });
 
 test('an X-Processor Pro plan writes its boot files, manifests, store files and optional LUTs', () => {
   const card = [
-    firmwareFile('FFBOOT.BIN', digest('1'), 'xt20-211'),
+    file('FFBOOT.BIN', digest('1'), 'X-Processor Pro'),
+    file('FFAUTO.BIN', digest('3'), 'X-Processor Pro'),
     firmwareFile('FFSYS.BIN', digest('2'), 'xt20-211'),
-    firmwareFile('FFAUTO.BIN', digest('3'), 'xt20-211'),
     file('FUJIMOD/LUTS/FUJI.CUB', digest('4')),
     file('FUJIMOD/RECIPES/A.JSN', digest('5')),
   ];
@@ -275,12 +290,10 @@ test('cameras whose root files differ from the chosen cameras’ cannot join the
     file('FFBOOT.BIN', digest('1'), 'EXR Processor II'),
     file('FFSYS.BIN', digest('2'), 'EXR Processor II'),
     file('FM_EXR2.BIN', digest('3'), 'EXR Processor II'),
-    firmwareFile('FFBOOT.BIN', digest('4'), 'xt20-211'),
+    file('FFBOOT.BIN', digest('4'), 'X-Processor Pro'),
+    file('FFAUTO.BIN', digest('6'), 'X-Processor Pro'),
     firmwareFile('FFSYS.BIN', digest('5'), 'xt20-211'),
-    firmwareFile('FFAUTO.BIN', digest('6'), 'xt20-211'),
-    firmwareFile('FFBOOT.BIN', digest('7'), 'xh1-215'),
     firmwareFile('FFSYS.BIN', digest('8'), 'xh1-215'),
-    firmwareFile('FFAUTO.BIN', digest('9'), 'xh1-215'),
   ];
   const x70 = camera('X70-110');
   const xe2 = camera('XE2-411');
@@ -293,6 +306,18 @@ test('cameras whose root files differ from the chosen cameras’ cannot join the
   expect(conflicting(all, [xt20], card)).toEqual(new Set(['X70-110', 'XE2-411', 'XH1-215']));
   expect(conflicting([xt20, xh1], [xh1], card)).toEqual(new Set(['XT20-211']));
   expect([...conflicting(all, [], card)]).toEqual([]);
+  // Two X-Processor Pro bodies cannot share a card even with identical FFSYS.BIN or an empty card.
+  expect(conflicting([xt20, xh1], [xt20], [])).toEqual(new Set(['XH1-215']));
+  const plan = sdBootV2Plan({
+    cameras: [xt20, xh1],
+    card,
+    releases: new Map([
+      ['XT20-211', { firmware: 'XT20-211', version: '1', fs: {} }],
+      ['XH1-215', { firmware: 'XH1-215', version: '1', fs: {} }],
+    ]),
+    excluded: new Set(),
+  });
+  expect(plan.problems).toContain('Choose one X-Processor Pro camera per SD card.');
 });
 
 test('recipe and film files are offered only to cameras whose release has the mod that reads them', () => {

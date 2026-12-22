@@ -62,6 +62,8 @@ function release(
     name: 'Release 2',
     published_at: '2026-10-26T00:00:00Z',
     prerelease: false,
+    firmwareTags: {},
+    releaseBases: {},
   };
 }
 
