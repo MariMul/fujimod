@@ -183,6 +183,7 @@ export function startHome(
         releases: new Map([[camera.id, ota]]),
         excluded: new Set(),
         firmwareTags: index.firmwareTags,
+        processorTags: index.processorTags,
       });
       if (problems.length) throw Error(problems[0]);
       return files;

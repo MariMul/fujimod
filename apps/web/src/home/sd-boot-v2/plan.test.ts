@@ -136,6 +136,7 @@ test('an X-Processor Pro plan writes its boot files, manifests, store files and 
     cameras: [cameraWithLut],
     card,
     releases,
+    processorTags: {},
     excluded: new Set(),
   });
   expect(plan.problems).toEqual([]);
@@ -153,6 +154,7 @@ test('an X-Processor Pro plan writes its boot files, manifests, store files and 
     cameras: [{ ...cameraWithLut, mods: ['recipes'] }],
     card,
     releases,
+    processorTags: {},
     excluded: new Set(),
   });
   expect(withoutLut.files.map((entry) => entry.path)).not.toContain('FUJIMOD/LUTS/FUJI.CUB');
@@ -220,6 +222,7 @@ test('the plan writes boot files, chosen card files, both manifests and one copy
     cameras: [camera('X70-110'), camera('XE2-411')],
     card,
     releases,
+    processorTags: {},
     excluded: new Set(['FUJIMOD/RECIPES/B.JSN']),
   });
   expect(plan.problems).toEqual([]);
@@ -271,6 +274,7 @@ test('store files carry the release tag of the camera whose manifest names them'
       ],
     ]),
     firmwareTags: { 'x70-110': 'v1', 'xe2-411': 'v2' },
+    processorTags: {},
     excluded: new Set(),
   });
   expect(plan.problems).toEqual([]);
@@ -285,6 +289,7 @@ test('missing boot files or release manifests stop the download', () => {
     cameras: [camera('X70-110')],
     card: [file('FFBOOT.BIN', digest('1'), 'EXR Processor II')],
     releases: new Map(),
+    processorTags: {},
     excluded: new Set(),
   });
   expect(plan.problems).toEqual([
@@ -292,7 +297,13 @@ test('missing boot files or release manifests stop the download', () => {
     'The X70-110 release files are unavailable.',
   ]);
   expect(
-    sdBootV2Plan({ cameras: [], card: [], releases: new Map(), excluded: new Set() }).problems,
+    sdBootV2Plan({
+      cameras: [],
+      card: [],
+      releases: new Map(),
+      processorTags: {},
+      excluded: new Set(),
+    }).problems,
   ).toHaveLength(1);
   expect(sdBootV2Files([], 'Other').missing).toEqual([]);
 });
@@ -327,6 +338,7 @@ test('cameras whose root files differ from the chosen cameras’ cannot join the
       ['XT20-211', { firmware: 'XT20-211', version: '1', fs: {} }],
       ['XH1-215', { firmware: 'XH1-215', version: '1', fs: {} }],
     ]),
+    processorTags: {},
     excluded: new Set(),
   });
   expect(plan.problems).toContain('Choose one X-Processor Pro camera per SD card.');
@@ -361,6 +373,7 @@ test('a firmware’s own SD card files never join other cameras’ cards', () =>
     cameras: [camera('X70-110')],
     card,
     releases: new Map([['X70-110', { firmware: 'X70-110', version: '1', fs: {} }]]),
+    processorTags: {},
     excluded: new Set(),
   });
   expect(plan.problems).toEqual([]);
@@ -404,7 +417,13 @@ test('a model folder binds the manifest to one firmware version', () => {
   const cameras = [camera('X100VI-131'), camera('X100VI-132')];
   const releases = new Map(cameras.map(({ id }) => [id, { firmware: id, version: '1', fs: {} }]));
   expect(conflicting(cameras, [cameras[0]], [])).toEqual(new Set(['X100VI-132']));
-  const { files, problems } = sdBootV2Plan({ cameras, card: [], releases, excluded: new Set() });
+  const { files, problems } = sdBootV2Plan({
+    cameras,
+    card: [],
+    releases,
+    processorTags: {},
+    excluded: new Set(),
+  });
   expect(problems).toContain('Choose one firmware version for X100VI-132.');
   const manifests = files.filter((file) => file.path === 'FUJIMOD/SYSTEM/X100VI/A.JSN');
   expect(manifests).toHaveLength(1);

@@ -199,8 +199,11 @@ export interface CardPlanInput {
   card: readonly SdCardFile[];
   releases: ReadonlyMap<string, SdBootV2Release>;
   firmwareTags?: Record<string, string>;
-  /** The release each processor's boot files come from, when not the current one. */
-  processorTags?: Record<string, string>;
+  /**
+   * The release each processor's boot files come from (`LoadedRelease.processorTags`). Required, so
+   * no caller silently takes files of an older release from the current one.
+   */
+  processorTags: Record<string, string> | undefined;
   /** Optional card files the user unchecked. */
   excluded: ReadonlySet<string>;
 }

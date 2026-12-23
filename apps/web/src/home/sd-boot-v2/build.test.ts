@@ -65,6 +65,7 @@ test('the card ZIP holds every checked file and a clean Git repository of FUJIMO
         },
       ],
     ]),
+    processorTags: {},
     excluded: new Set(),
   });
   expect(plan.problems).toEqual([]);

@@ -166,6 +166,7 @@ async function selectedPlan(release: LoadedRelease, fetcher: typeof fetch) {
     cameras,
     releases: new Map(manifests),
     card: release.sd_card_files ?? [],
+    processorTags: {},
     excluded: new Set(),
   });
   expect(plan.problems).toEqual([]);
