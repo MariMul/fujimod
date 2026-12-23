@@ -77,9 +77,7 @@ test('accepts a pure xpp-sd-boot-v2 index without patches', () => {
 });
 
 test('accepts a mixed EXR II patched and X-T20 xpp-sd-boot-v2 index', () => {
-  const validated = validateIndex(
-    index([exrEntry(), xppEntry()], { [exrStock]: 'test.fmpatch' }),
-  );
+  const validated = validateIndex(index([exrEntry(), xppEntry()], { [exrStock]: 'test.fmpatch' }));
   expect(validated.firmwares.map((entry) => entry.id)).toEqual(['x-e2-400', 'xt20-211']);
 });
 
@@ -88,26 +86,18 @@ test('still rejects a non-XPP entry missing its patch or patch metadata', () => 
   for (const missing of ['patch_sha256', 'patch_bytes'] as const) {
     const entry = { ...exrEntry() } as Record<string, unknown>;
     delete entry[missing];
-    expect(() => validateIndex(index([entry], { [exrStock]: 'test.fmpatch' }))).toThrow(
-      /invalid/,
-    );
+    expect(() => validateIndex(index([entry], { [exrStock]: 'test.fmpatch' }))).toThrow(/invalid/);
   }
 });
 
 test('rejects an xpp-sd-boot-v2 entry with stray patch metadata', () => {
-  expect(() =>
-    validateIndex(
-      index([{ ...xppEntry(), release_manifest: undefined }], {}),
-    ),
-  ).toThrow(/invalid/);
-  expect(() =>
-    validateIndex(
-      index([{ ...xppEntry(), release_manifest: '../XT20-211-latest.json' }], {}),
-    ),
-  ).toThrow(/invalid/);
-  expect(() => validateIndex(index([xppEntry()], { [stock]: 'test.fmpatch' }))).toThrow(
+  expect(() => validateIndex(index([{ ...xppEntry(), release_manifest: undefined }], {}))).toThrow(
     /invalid/,
   );
+  expect(() =>
+    validateIndex(index([{ ...xppEntry(), release_manifest: '../XT20-211-latest.json' }], {})),
+  ).toThrow(/invalid/);
+  expect(() => validateIndex(index([xppEntry()], { [stock]: 'test.fmpatch' }))).toThrow(/invalid/);
   for (const extra of [{ patch_sha256: patchSha }, { patch_bytes: 128 }]) {
     expect(() => validateIndex(index([{ ...xppEntry(), ...extra }], {}))).toThrow(/invalid/);
   }
@@ -126,7 +116,7 @@ test('rejects an orphan key in the patch map', () => {
 
 test('verifyPatch refuses an entry without patch metadata', async () => {
   const validated = validateIndex(index([xppEntry()], {}));
-  await expect(
-    verifyPatch(validated, validated.firmwares[0], new Uint8Array(0)),
-  ).rejects.toThrow(/patch/i);
+  await expect(verifyPatch(validated, validated.firmwares[0], new Uint8Array(0))).rejects.toThrow(
+    /patch/i,
+  );
 });
