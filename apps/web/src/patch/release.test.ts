@@ -2,6 +2,8 @@ import { expect, test, vi } from 'vite-plus/test';
 import { loadRelease, loadReleaseFiles, releaseAssetUrl } from './release.ts';
 import { validateIndex, verifyPatch } from './catalog.ts';
 import { sha256 } from './patcher.ts';
+import { releaseCameras, sdBootV2Plan } from '../home/sd-boot-v2/plan.ts';
+import type { Firmware } from '../catalog.ts';
 const source = 'a'.repeat(64);
 async function encodePatch(sourceSha: string, firmware: string, release: string, fpupdate = false) {
   const program = new Uint8Array(20);
@@ -257,6 +259,103 @@ test('each firmware uses the release named for its body even when asset names re
     verifyPatch(release, xe2s, xe2sPatch, 'boot', release.firmwareTags[xe2s.id]),
   ).resolves.toMatchObject({ firmware: 'xe2s-111', release: 'v1' });
   await expect(verifyPatch(release, xe2s, xe2sPatch)).rejects.toThrow(/release index/);
+});
+test('a processor without boot files in the current release takes its whole set from the newest release that has them', async () => {
+  const f = await fixture();
+  const xt20Sha = 'b'.repeat(64);
+  const xh1Sha = 'c'.repeat(64);
+  const patchless = (id: string, sha: string) => {
+    const { patch_sha256: _sha, patch_bytes: _bytes, ...entry } = f.index.firmwares[0];
+    return {
+      ...entry,
+      id,
+      sha256: sha,
+      image_mode: 'xpp-sd-boot-v2',
+      release_manifest: `${id.toUpperCase()}-latest.json`,
+    };
+  };
+  const bootFile = (
+    path: string,
+    asset: string,
+    owner: { processor?: string; firmware?: string },
+  ) => ({
+    path,
+    asset,
+    sha256: 'd'.repeat(64),
+    bytes: 12,
+    ...owner,
+  });
+  const exr = { processor: 'EXR Processor II' };
+  const xpp = { processor: 'X-Processor Pro' };
+  const older = (tag: string, id: string, sha: string) => ({
+    ...f.index,
+    release: tag,
+    patches: {},
+    firmwares: [patchless(id, sha)],
+    sd_card_files: [
+      bootFile('FFBOOT.BIN', `EXR-${tag}.BIN`, exr),
+      bootFile('FFBOOT.BIN', `BOOT-${tag}.BIN`, xpp),
+      bootFile('FFAUTO.BIN', `AUTO-${tag}.BIN`, xpp),
+      bootFile('FFSYS.BIN', `SYS-${tag}.BIN`, { firmware: id }),
+    ],
+  });
+  const current = {
+    ...f.index,
+    firmwares: [{ ...f.index.firmwares[0], id: 'x70-110' }],
+    sd_card_files: [bootFile('FFBOOT.BIN', 'EXR-v2.BIN', exr)],
+  };
+  f.files.set('/releases/v2/patches.json', Response.json(current));
+  f.files.set('/releases/v0/patches.json', Response.json(older('v0', 'xh1-215', xh1Sha)));
+  f.files.set('/releases/v1/patches.json', Response.json(older('v1', 'xt20-211', xt20Sha)));
+  // The older release is listed first: the publication date decides, not the order.
+  f.files.set(
+    '/releases/bodies',
+    Response.json({
+      bodies: {
+        'XH1-215': { tag: 'v0', published_at: '2026-08-26T00:00:00Z' },
+        'XT20-211': { tag: 'v1', published_at: '2026-09-26T00:00:00Z' },
+        'X70-110': { tag: 'v2', published_at: '2026-10-26T00:00:00Z' },
+      },
+    }),
+  );
+  const release = await loadRelease('https://fujimod.com/', f.fetcher);
+  if (!release) throw Error('Release unavailable');
+  expect(() => validateIndex(release)).not.toThrow();
+  expect(release.processorTags).toEqual({ 'EXR Processor II': 'v2', 'X-Processor Pro': 'v1' });
+  expect(release.sd_card_files?.map((file) => file.asset).sort()).toEqual([
+    'AUTO-v1.BIN',
+    'BOOT-v1.BIN',
+    'EXR-v2.BIN',
+    'SYS-v0.BIN',
+    'SYS-v1.BIN',
+  ]);
+  // Patchless bodies add no entry to the patch map.
+  expect(Object.keys(release.patches)).toEqual([source]);
+  const cameras = releaseCameras(
+    release.firmwares,
+    [
+      { sha256: xt20Sha, processor: 'X-Processor Pro' },
+      { sha256: xh1Sha, processor: 'X-Processor Pro' },
+    ] as Firmware[],
+    release.sd_card_files ?? [],
+  );
+  expect(cameras.map((camera) => camera.id).sort()).toEqual(['XH1-215', 'XT20-211']);
+  const plan = sdBootV2Plan({
+    cameras: cameras.filter((camera) => camera.id === 'XH1-215'),
+    card: release.sd_card_files ?? [],
+    releases: new Map([['XH1-215', { firmware: 'XH1-215', version: '1', fs: {} }]]),
+    firmwareTags: release.firmwareTags,
+    processorTags: release.processorTags,
+    excluded: new Set(),
+  });
+  expect(plan.problems).toEqual([]);
+  expect(
+    plan.files.flatMap((file) =>
+      file.from === 'release'
+        ? [releaseAssetUrl(release, file.asset, file.releaseTag).pathname]
+        : [],
+    ),
+  ).toEqual(['/releases/v1/BOOT-v1.BIN', '/releases/v1/AUTO-v1.BIN', '/releases/v0/SYS-v0.BIN']);
 });
 test('missing notes produces no text, and omitted download switches default to false without mutation', async () => {
   const f = await fixture();

@@ -43,6 +43,11 @@ unless the release sets them:
   entry's `update_filename`, the name the body's updater looks for
   (`FPUPDATE.DAT`, `FWUP0009.DAT`, …).
 
+An entry with `image_mode` `xpp-sd-boot-v2` is patchless: it has no entry in
+`patches` and no `patch_sha256` or `patch_bytes`, because the camera starts from the
+SD card files alone. Its `release_manifest` names the release asset with that body's
+OTA release manifest (`XT20-211-latest.json`).
+
 Each firmware entry lists the mods built into its release in `mods`; the
 SD card download orders its cameras by that count.
 
@@ -51,12 +56,15 @@ Each entry has the card `path` in upper-case 8.3 names
 (`FUJIMOD/RECIPES/AGFAOPT.JSN`), the release `asset` that holds it, its
 `sha256` and `bytes`, and optionally `title`, `author` and `source`. Entries with a
 `processor` (a catalog processor name such as `EXR Processor II`) are that
-processor's SD boot files at the card root (`FFBOOT.BIN`, `FFSYS.BIN`,
-`FM_EXR2.BIN`) and are written only for its cameras; the others are optional
-files the user may leave out. Entries with a `firmware` (a `firmwares[].id`)
-belong to that body's own SD card, `card` naming which (`install` or
-`rescue`), and are never written for other cameras; one body's cards may share
-a path. Local development adds a card file directory
+processor's SD boot files at the card root (`FFBOOT.BIN`, `FFSYS.BIN` and
+`FM_EXR2.BIN` for EXR Processor II; `FFBOOT.BIN` and `FFAUTO.BIN` for
+X-Processor Pro) and are written only for its cameras. Entries with a `firmware`
+(a `firmwares[].id`) belong to that body and are never written for other cameras.
+With a `card` (`install`, `rescue` or `remove`) they are files of that separate
+SD card, and one body's cards may share a path. Without a `card` they are the
+body's own SD boot files: an X-Processor Pro body's `FFSYS.BIN`, so one SD card
+holds one X-Processor Pro camera. Entries with neither `processor` nor `firmware`
+are optional files the user may leave out. Local development adds a card file directory
 (`card.json` and its assets) to the configured release with
 `FUJIMOD_CARD_FILES`.
 
@@ -73,16 +81,19 @@ and verified when used.
 
 `LoadedRelease` includes all validated `PatchIndex` fields plus `tag`, `name`,
 `published_at`, `prerelease`, the absolute `assetBase` URL, `firmwareTags`
-(each included firmware's owning release tag), `releaseBases` (absolute
+(each included firmware's owning release tag), `processorTags` (the release tag each
+processor's SD boot files come from), `releaseBases` (absolute
 `/releases/<tag>/` URLs keyed by release tag) and optional `notesText`
 (Markdown text). `notes` retains the index's filename.
 
 Filenames in `patches`, `notes` and `sd_card_files` stay plain catalog asset
 names. `releaseAssetUrl(release, name, releaseTag?)` resolves a name through
 `releaseBases[releaseTag]`, falling back to `assetBase`. Firmware patches and
-firmware-scoped card files resolve through `firmwareTags[firmware.id]`;
-processor, common and optional card files and release notes resolve through the
-current release. Pass `firmwareTags` and `releaseBases` to the patch worker so
+firmware-scoped card files resolve through `firmwareTags[firmware.id]`, and
+processor files through `processorTags[processor]`. A processor's files all come
+from the current release or, when it has none for that processor, from the newest
+body release that does. Common and optional card files and release notes resolve
+through the current release. Pass `firmwareTags` and `releaseBases` to the patch worker so
 it resolves and verifies each firmware's patch against the same owner tag.
 
 `loadOtaRelease(assetBase, firmware)` fetches `<firmware>-latest.json` under the

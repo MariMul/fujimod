@@ -48,10 +48,7 @@ function firmware(overrides: Partial<Firmware> & Pick<Firmware, 'id' | 'sha256'>
   };
 }
 
-function release(
-  firmwares: PatchFirmware[],
-  patches: Record<string, string> = {},
-): LoadedRelease {
+function release(firmwares: PatchFirmware[], patches: Record<string, string> = {}): LoadedRelease {
   return {
     schema: 2,
     release: 'v2',
@@ -63,6 +60,7 @@ function release(
     published_at: '2026-10-26T00:00:00Z',
     prerelease: false,
     firmwareTags: {},
+    processorTags: {},
     releaseBases: {},
   };
 }
@@ -73,20 +71,14 @@ function catalog(firmwares: Firmware[]): Catalog {
 
 test('supportedCameras includes a patchless xpp-sd-boot-v2 entry with mod: true', () => {
   const xpp = firmware({ id: 'xt20-211', sha256: xppSha });
-  const entries = supportedCameras(
-    catalog([xpp]),
-    release([xppReleaseEntry], {}),
-  );
+  const entries = supportedCameras(catalog([xpp]), release([xppReleaseEntry], {}));
   expect(entries).toEqual([{ firmware: xpp, mod: true, emu: false }]);
 });
 
 test('supportedCameras omits a catalog entry without emulate, patch or xpp release entry', () => {
   const xpp = firmware({ id: 'xt20-211', sha256: xppSha });
   const plain = firmware({ id: 'x-t10-100', sha256: plainSha });
-  const entries = supportedCameras(
-    catalog([xpp, plain]),
-    release([xppReleaseEntry], {}),
-  );
+  const entries = supportedCameras(catalog([xpp, plain]), release([xppReleaseEntry], {}));
   expect(entries.map((entry) => entry.firmware.sha256)).toEqual([xppSha]);
 });
 

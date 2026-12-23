@@ -27,6 +27,7 @@ export function SdBootV2Download(props: {
   selection?: { params: URLSearchParams; onChange: (models: readonly string[]) => void };
   release?: ReleaseFiles & {
     firmwareTags?: Record<string, string>;
+    processorTags?: Record<string, string>;
     releaseBases?: Record<string, string>;
   };
   catalog: readonly Firmware[];
@@ -52,13 +53,8 @@ export function SdBootV2Download(props: {
   const chosen = createMemo(() => cameras().filter((camera) => chosenIds().has(camera.id)));
   const blocked = createMemo(() => conflicting(cameras(), chosen(), card()));
   const processors = createMemo(() => [...new Set(chosen().map((camera) => camera.processor))]);
-  const loader = createMemo(() => {
-    for (const processor of processors()) {
-      const stage2 = sdBootV2For(processor)?.stage2;
-      if (stage2) return stage2;
-    }
-    return undefined;
-  });
+  /** Cameras of different processors never share an SD card, so the first one's files apply. */
+  const boot = createMemo(() => sdBootV2For(processors()[0] ?? ''));
   const rootFiles = createMemo(() => [
     ...new Set(
       chosen().flatMap((camera) =>
@@ -92,6 +88,7 @@ export function SdBootV2Download(props: {
       releases: loaded(),
       excluded: excluded(),
       firmwareTags: props.release?.firmwareTags,
+      processorTags: props.release?.processorTags,
     }),
   );
   const pending = () => chosen().some((camera) => !releases().has(camera.id));
@@ -284,7 +281,7 @@ export function SdBootV2Download(props: {
         name: `${camera.model} version ${camera.version}`,
       }))}
       files={['FUJIMOD', ...rootFiles()]}
-      loader={loader()}
+      boot={boot()}
       download={undefined}
     />
   );

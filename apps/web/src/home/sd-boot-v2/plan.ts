@@ -32,13 +32,24 @@ export interface SdBootV2Processor {
   shared?: readonly string[];
   /** Root files scoped to one body's catalog firmware id. */
   scoped?: readonly string[];
+  /** The root file BOOT SETUP → AUTOMATIC starts from the SD card. */
+  automatic: string;
+  /** The root files to delete to remove FujiMod. */
+  remove: readonly string[];
 }
 const sdBootV2Processors: Record<string, SdBootV2Processor> = {
-  'EXR Processor II': { name: 'EXR II', stage2: 'FM_EXR2.BIN' },
+  'EXR Processor II': {
+    name: 'EXR II',
+    stage2: 'FM_EXR2.BIN',
+    automatic: 'FM_EXR2.BIN',
+    remove: ['FFBOOT.BIN', 'FM_EXR2.BIN'],
+  },
   'X-Processor Pro': {
     name: 'X-Processor Pro',
     shared: ['FFBOOT.BIN', 'FFAUTO.BIN'],
     scoped: ['FFSYS.BIN'],
+    automatic: 'FFAUTO.BIN',
+    remove: ['FFBOOT.BIN', 'FFAUTO.BIN', 'FFSYS.BIN'],
   },
 };
 export function sdBootV2For(processor: string): SdBootV2Processor | undefined {
@@ -114,11 +125,7 @@ export function releaseCameras(
 }
 
 /** Root files written for one camera: the release's files, and the documented names it lacks. */
-export function sdBootV2Files(
-  card: readonly SdCardFile[],
-  processor: string,
-  firmware?: string,
-) {
+export function sdBootV2Files(card: readonly SdCardFile[], processor: string, firmware?: string) {
   const boot = sdBootV2For(processor);
   const files = bootFilesFor(card, processor, firmware);
   if (!boot) return { files, missing: [] };
@@ -192,6 +199,8 @@ export interface CardPlanInput {
   card: readonly SdCardFile[];
   releases: ReadonlyMap<string, SdBootV2Release>;
   firmwareTags?: Record<string, string>;
+  /** The release each processor's boot files come from, when not the current one. */
+  processorTags?: Record<string, string>;
   /** Optional card files the user unchecked. */
   excluded: ReadonlySet<string>;
 }
@@ -204,45 +213,40 @@ export function sdBootV2Plan(input: CardPlanInput): { files: PlannedFile[]; prob
     problems: string[] = [];
   const releaseFile = (file: SdCardFile): PlannedFile => {
     const releaseTag =
-      file.firmware === undefined ? undefined : input.firmwareTags?.[file.firmware];
+      file.firmware !== undefined
+        ? input.firmwareTags?.[file.firmware]
+        : file.processor !== undefined
+          ? input.processorTags?.[file.processor]
+          : undefined;
     return { ...file, from: 'release', ...(releaseTag === undefined ? {} : { releaseTag }) };
   };
   if (!input.cameras.length) return { files, problems: ['Choose a camera.'] };
-  const seenShared = new Set<string>();
+  const rootFiles = new Map<string, string>();
   const scopedOwners = new Map<string, string>();
-  for (const camera of input.cameras) {
-    const bootDefinition = sdBootV2For(camera.processor);
-    if (!bootDefinition) continue;
-    const sharedNames = new Set(sharedBootFileNames(bootDefinition));
-    const scopedNames = new Set(scopedBootFileNames(bootDefinition));
-    if (!seenShared.has(camera.processor)) {
-      seenShared.add(camera.processor);
-      const sharedFiles = sharedBootFilesFor(input.card, camera.processor);
-      const missingShared = [...sharedNames].filter(
-        (name) => !sharedFiles.some((file) => file.path === name),
-      );
-      if (missingShared.length && !scopedNames.size)
-        problems.push(
-          `This release has no ${missingShared.join(', ')} for ${camera.processor} cameras.`,
-        );
-      for (const file of sharedFiles) files.push(releaseFile(file));
-    }
-    if (scopedNames.size) {
-      const owner = scopedOwners.get(camera.processor);
-      if (owner !== undefined && owner !== camera.id) {
-        problems.push(`Choose one ${camera.processor} camera per SD card.`);
+  const incomplete = new Set<string>();
+  for (const { id, processor } of input.cameras) {
+    const boot = sdBootV2For(processor);
+    if (!boot) continue;
+    if (boot.scoped?.length) {
+      const owner = scopedOwners.get(processor) ?? id;
+      if (owner !== id) {
+        problems.push(`Choose one ${processor} camera per SD card.`);
         continue;
       }
-      if (owner === undefined) {
-        scopedOwners.set(camera.processor, camera.id);
-        const boot = sdBootV2Files(input.card, camera.processor, camera.id);
-        if (boot.missing.length)
-          problems.push(
-            `This release has no ${boot.missing.join(', ')} for ${camera.processor} cameras.`,
-          );
-        for (const file of boot.files)
-          if (scopedNames.has(file.path)) files.push(releaseFile(file));
-      }
+      scopedOwners.set(processor, id);
+    }
+    const root = sdBootV2Files(input.card, processor, id);
+    if (root.missing.length && !incomplete.has(processor)) {
+      incomplete.add(processor);
+      problems.push(`This release has no ${root.missing.join(', ')} for ${processor} cameras.`);
+    }
+    for (const file of root.files) {
+      const added = rootFiles.get(file.path);
+      if (added === undefined) {
+        rootFiles.set(file.path, file.sha256);
+        files.push(releaseFile(file));
+      } else if (added !== file.sha256)
+        problems.push(`The chosen cameras need different ${file.path} files.`);
     }
   }
   for (const file of input.card)

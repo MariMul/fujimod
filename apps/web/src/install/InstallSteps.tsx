@@ -43,8 +43,8 @@ export function InstallSteps(props: {
   cameras: readonly InstallCamera[];
   /** Names unzipped onto the SD card's top level. */
   files: readonly string[];
-  /** SD boot v2's FujiMod loader on the SD card, such as `FM_EXR2.BIN`. */
-  loader?: string;
+  /** SD boot v2's root files: the one automatic boot starts, and those to delete to remove FujiMod. */
+  boot?: { automatic: string; remove: readonly string[] };
   download: JSX.Element;
   /** Called with a message when a camera lacks boot instructions. */
   onError?: (message: string) => void;
@@ -221,8 +221,8 @@ export function InstallSteps(props: {
             <li>
               <strong>SET-UP → FUJIMOD SET-UP → BOOT SETUP</strong> → choose{' '}
               <strong>AUTOMATIC</strong>. This modifies the camera firmware to automatically boot{' '}
-              <code>{props.loader}</code> from the SD card if present. Modifying firmware is risky,
-              so a complete backup will be performed first.{' '}
+              <code>{props.boot?.automatic}</code> from the SD card if present. Modifying firmware
+              is risky, so a complete backup will be performed first.{' '}
               <em>
                 If you change SD cards or remove FUJIMOD files, your camera will start the original
                 firmware.
@@ -234,8 +234,8 @@ export function InstallSteps(props: {
           <h3>Remove FujiMod</h3>
           <p>
             Make sure <strong>SET-UP → FUJIMOD SET-UP → BOOT SETUP</strong> is set to{' '}
-            <strong>MANUAL</strong>. Then, delete <code>FFBOOT.BIN</code> and{' '}
-            <code>{props.loader}</code> from the SD card.
+            <strong>MANUAL</strong>. Then, delete <FileList files={props.boot?.remove ?? []} /> from
+            the SD card.
           </p>
         </aside>
       </Show>

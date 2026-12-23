@@ -10,7 +10,10 @@ export interface ReleaseFiles extends PatchIndex {
 }
 export type LoadedRelease = ReleaseFiles &
   ReleaseInfo & {
+    /** The release each firmware's own files come from, keyed by firmware id. */
     firmwareTags: Record<string, string>;
+    /** The release each processor's SD boot files come from, keyed by processor name. */
+    processorTags: Record<string, string>;
     releaseBases: Record<string, string>;
   };
 
@@ -24,7 +27,12 @@ export function releaseAssetUrl(
 }
 
 interface ReleaseBodies {
-  bodies: Record<string, { tag: string }>;
+  bodies: Record<string, { tag: string; published_at: string }>;
+}
+
+/** The processors a release has SD boot files for. */
+function bootProcessors(files: ReleaseFiles): string[] {
+  return [...new Set((files.sd_card_files ?? []).flatMap(({ processor }) => processor ?? []))];
 }
 
 /** Fetch just the files for the requested version. Never fall back to a newer build. */
@@ -66,14 +74,20 @@ export async function loadRelease(
       ...info,
       ...(notesText !== undefined && { notesText }),
       firmwareTags: Object.fromEntries(files.firmwares.map((firmware) => [firmware.id, info.tag])),
+      processorTags: Object.fromEntries(
+        bootProcessors(files).map((processor) => [processor, info.tag]),
+      ),
       releaseBases: { [info.tag]: files.assetBase },
     };
   }
   if (!bodiesResponse.ok) throw Error('Release bodies unavailable.');
   const { bodies } = (await bodiesResponse.json()) as ReleaseBodies;
   const tagFor = (id: string) => bodies[sdBootV2Firmware(id)]?.tag ?? info.tag;
+  const newestFirst = Object.values(bodies).sort(
+    (a, b) => Date.parse(b.published_at) - Date.parse(a.published_at),
+  );
   const tags = new Set<string>();
-  for (const body of Object.values(bodies)) if (body.tag !== info.tag) tags.add(body.tag);
+  for (const body of newestFirst) if (body.tag !== info.tag) tags.add(body.tag);
   const tagFiles = new Map<string, ReleaseFiles>();
   for (const tag of tags) tagFiles.set(tag, await loadReleaseFiles(base, tag, fetcher));
   const releaseBases: Record<string, string> = {
@@ -96,12 +110,24 @@ export async function loadRelease(
     for (const firmware of filesForTag.firmwares) {
       if (bodies[sdBootV2Firmware(firmware.id)]?.tag !== tag) continue;
       const name = filesForTag.patches[firmware.sha256];
-      patches[firmware.sha256] = name;
+      if (name === undefined) delete patches[firmware.sha256];
+      else patches[firmware.sha256] = name;
     }
   }
   const commonCards = (files.sd_card_files ?? []).filter(
     (file) => file.processor !== undefined || file.firmware === undefined,
   );
+  // A processor's boot files belong together, so the whole set comes from one release: the current
+  // one, or else the newest that has them.
+  const processorTags = Object.fromEntries(
+    bootProcessors(files).map((processor) => [processor, info.tag]),
+  );
+  for (const [tag, filesForTag] of tagFiles) {
+    const added = bootProcessors(filesForTag).filter((processor) => !(processor in processorTags));
+    for (const processor of added) processorTags[processor] = tag;
+    for (const file of filesForTag.sd_card_files ?? [])
+      if (file.processor !== undefined && added.includes(file.processor)) commonCards.push(file);
+  }
   const firmwareCards: NonNullable<PatchIndex['sd_card_files']> = [];
   for (const firmware of firmwares) {
     const tag = firmwareTags[firmware.id];
@@ -119,10 +145,11 @@ export async function loadRelease(
     ...(notesText !== undefined && { notesText }),
     firmwares,
     patches,
-    ...(files.sd_card_files || firmwareCards.length
+    ...(files.sd_card_files || commonCards.length || firmwareCards.length
       ? { sd_card_files: [...commonCards, ...firmwareCards] }
       : {}),
     firmwareTags,
+    processorTags,
     releaseBases,
   };
 }

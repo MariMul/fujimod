@@ -208,7 +208,6 @@ export function validateIndex(value: unknown): PatchIndex {
   }
   if (
     Object.keys(index.patches).length !== patched.size ||
-    new Set(Object.values(index.patches)).size !== patched.size ||
     !Object.keys(index.patches).every((sha) => patched.has(sha))
   )
     throw new Error('The release patch map is inconsistent.');

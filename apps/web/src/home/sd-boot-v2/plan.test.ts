@@ -4,6 +4,7 @@ import type { Firmware } from '../../catalog';
 import { storeName, validateOtaRelease, type SdBootV2Release } from '../../ota/release';
 import {
   sdBootV2Files,
+  sdBootV2For,
   sdBootV2Plan,
   conflicting,
   offered,
@@ -155,6 +156,17 @@ test('an X-Processor Pro plan writes its boot files, manifests, store files and 
     excluded: new Set(),
   });
   expect(withoutLut.files.map((entry) => entry.path)).not.toContain('FUJIMOD/LUTS/FUJI.CUB');
+});
+
+test('the install steps name each processor’s automatic boot file and the files to delete', () => {
+  expect(sdBootV2For('EXR Processor II')).toMatchObject({
+    automatic: 'FM_EXR2.BIN',
+    remove: ['FFBOOT.BIN', 'FM_EXR2.BIN'],
+  });
+  expect(sdBootV2For('X-Processor Pro')).toMatchObject({
+    automatic: 'FFAUTO.BIN',
+    remove: ['FFBOOT.BIN', 'FFAUTO.BIN', 'FFSYS.BIN'],
+  });
 });
 
 test('store names and release manifests follow the camera update layer', () => {
