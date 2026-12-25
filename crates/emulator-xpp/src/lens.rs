@@ -42,6 +42,14 @@
 //! is inferred, not decoded. The pin
 //! reaches the interrupt controller through an external interrupt line.
 //! Commands the profile does not answer are answered with 0 and counted.
+//!
+//! A run can declare a focus axis ([`LensPort::set_focus`]). The data of a
+//! focus drive (command 0x56) is then its absolute target, a signed halfword
+//! (X-T20 2.11 0xc7ccb4 stores the target there), clamped to the declared
+//! travel; the position becomes the target when the ready line is released.
+//! Command 0x21 reads the position back: 0xd3ce04 asks through 0xc7c238,
+//! which builds command 0x21, and 0xd3ce90 stores the signed reply in the
+//! focus position cache. Without a declared axis both answer as before.
 //! The lens's delays are declared inputs, not measurements; the lens samples
 //! the power output once per declared poll period.
 use crate::resets::ExternalLines;
@@ -78,7 +86,9 @@ const DATA_PAGE_BYTES: usize = 0x800;
 /// playback screen never appears. Which of the three moves the lens is not
 /// decoded; 0xa0 carries a data word like a drive and is the last before
 /// the wait, so it is taken to be the move.
-const MOVES: [u32; 4] = [0x40, 0x56, 0xa9, 0xa0];
+const FOCUS_POSITION: u32 = 0x21;
+const FOCUS_DRIVE: u32 = 0x56;
+const MOVES: [u32; 4] = [0x40, FOCUS_DRIVE, 0xa9, 0xa0];
 
 fn checksum(word: u32) -> u32 {
     ([7, 12, 17, 22, 27]
@@ -152,6 +162,18 @@ impl Link {
     }
 }
 
+/// A declared focus axis: the lens's own signed units, infinity lowest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Focus {
+    pub position: i16,
+    pub target: i16,
+    pub infinity: i16,
+    pub near: i16,
+    /// Drives that ended at a position other than the one they started from.
+    pub moves: u64,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
@@ -163,6 +185,8 @@ struct Line {
     poll_at: u64,
     drives: u64,
     unknown: BTreeMap<u32, u64>,
+    #[serde(default)]
+    focus: Option<Focus>,
 }
 
 /// The link state shared by the port and the PL330, which reaches the
@@ -266,6 +290,23 @@ impl LensPort {
             pins,
             lines,
         })
+    }
+    /// Declare the focus axis, with the lens at `position`.
+    pub fn set_focus(&mut self, position: i16, infinity: i16, near: i16) -> Result<(), String> {
+        if infinity >= near || !(infinity..=near).contains(&position) {
+            return Err("Invalid lens focus travel".into());
+        }
+        self.line.focus = Some(Focus {
+            position,
+            target: position,
+            infinity,
+            near,
+            moves: 0,
+        });
+        Ok(())
+    }
+    pub fn focus(&self) -> Option<Focus> {
+        self.line.focus
     }
     fn set_ready(&mut self, cx: &mut Cx<'_>, high: bool) {
         let (port, pin) = self.wiring.ready;
@@ -389,10 +430,16 @@ impl LensPort {
                         self.set_ready(cx, false);
                     }
                     self.line.drive_until = cx.now().checked_add(self.timing.drive);
+                    if let (FOCUS_DRIVE, Some(focus)) = (id, &mut self.line.focus) {
+                        let target = (received >> 16) as u16 as i16;
+                        focus.target = target.clamp(focus.infinity, focus.near);
+                    }
                 }
-                let data = match self.profile.replies.get(&id) {
-                    Some(&data) => u32::from(data),
-                    None => {
+                let position = self.line.focus.filter(|_| id == FOCUS_POSITION);
+                let data = match (position, self.profile.replies.get(&id)) {
+                    (Some(focus), _) => u32::from(focus.position as u16),
+                    (None, Some(&data)) => u32::from(data),
+                    (None, None) => {
                         *self.line.unknown.entry(id).or_default() += 1;
                         0
                     }
@@ -472,6 +519,7 @@ impl Device for LensPort {
                         poll_at: self.line.poll_at,
                         drives: self.line.drives,
                         unknown: std::mem::take(&mut self.line.unknown),
+                        focus: self.line.focus,
                         ..Line::default()
                     };
                     self.set_ready(cx, true);
@@ -491,6 +539,10 @@ impl Device for LensPort {
         }
         if self.line.drive_until.is_some_and(|at| now >= at) {
             self.line.drive_until = None;
+            if let Some(focus) = &mut self.line.focus {
+                focus.moves += u64::from(focus.position != focus.target);
+                focus.position = focus.target;
+            }
             self.set_ready(cx, true);
         }
     }
@@ -626,6 +678,37 @@ mod tests {
         let back = data.read(BASE + RECEIVE, 4).unwrap();
         write(lens, h, BASE + TRANSFER, 0);
         u32::from_be_bytes(back.try_into().unwrap())
+    }
+
+    #[test]
+    fn a_declared_focus_axis_follows_drives_and_reports_its_position() {
+        fn ask(lens: &mut LensPort, h: &mut TestHost, word: u32) -> u16 {
+            transfer(lens, h, seal(word));
+            transfer(lens, h, seal(ACK));
+            let reply = transfer(lens, h, 0);
+            transfer(lens, h, seal(ACK));
+            (reply >> 16) as u16
+        }
+        let (mut lens, _) = lens();
+        let mut h = TestHost::new();
+        lens.line.released = true;
+        assert_eq!(ask(&mut lens, &mut h, FOCUS_POSITION << 6), 0);
+        assert!(lens.set_focus(800, -9, 745).is_err());
+        lens.set_focus(300, -9, 745).unwrap();
+        assert_eq!(ask(&mut lens, &mut h, FOCUS_POSITION << 6), 300);
+        let target = |value: i16| u32::from(value as u16) << 16 | FOCUS_DRIVE << 6;
+        ask(&mut lens, &mut h, target(270));
+        assert_eq!(ask(&mut lens, &mut h, FOCUS_POSITION << 6), 300);
+        advance(&mut lens, &mut h, 60);
+        assert_eq!(ask(&mut lens, &mut h, FOCUS_POSITION << 6), 270);
+        ask(&mut lens, &mut h, target(-500));
+        advance(&mut lens, &mut h, 120);
+        assert_eq!(ask(&mut lens, &mut h, FOCUS_POSITION << 6) as i16, -9);
+        assert_eq!(lens.focus().unwrap().moves, 2);
+        let saved = lens.checkpoint().unwrap();
+        lens.set_focus(0, -9, 745).unwrap();
+        lens.restore_checkpoint(&saved).unwrap();
+        assert_eq!(lens.focus().unwrap().position, -9);
     }
 
     #[test]

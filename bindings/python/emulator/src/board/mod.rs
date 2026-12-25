@@ -2000,6 +2000,31 @@ impl Board {
             })
             .map_err(error)
     }
+    /// Declare the X-mount lens's focus axis: its position now and the ends of
+    /// its travel, in the lens's own signed units (infinity lowest).
+    fn xpp_lens_set_focus(
+        &mut self,
+        node: &str,
+        position: i16,
+        infinity: i16,
+        near: i16,
+    ) -> PyResult<()> {
+        let id = self.xpp_node(node)?;
+        self.board_mut()?
+            .with_device_inputs::<fujimod_emulator_xpp::lens::LensPort, _>(id, |lens, _| {
+                lens.set_focus(position, infinity, near)
+            })
+            .map_err(error)
+    }
+    /// The declared focus axis as (position, target, moves), or None.
+    fn xpp_lens_focus(&mut self, node: &str) -> PyResult<Option<(i16, i16, u64)>> {
+        let id = self.xpp_node(node)?;
+        self.board_mut()?
+            .with_device_inputs::<fujimod_emulator_xpp::lens::LensPort, _>(id, |lens, _| {
+                Ok(lens.focus().map(|f| (f.position, f.target, f.moves)))
+            })
+            .map_err(error)
+    }
     /// Change a declared register supplied by an X-Processor Pro I2C part.
     /// Firmware sees the new value only through its normal I2C transactions.
     fn xpp_i2c_part_input(
