@@ -880,11 +880,8 @@ mod tests {
         )
         .unwrap();
         // nop.w; vmov s0, r0; movs r2, #2; wfi, in Thumb state.
-        b.write_physical(
-            0x1000,
-            &words(&[0x8000f3af, 0x0a10ee00, 0xbf302202]),
-        )
-        .unwrap();
+        b.write_physical(0x1000, &words(&[0x8000f3af, 0x0a10ee00, 0xbf302202]))
+            .unwrap();
         b.write_register(0, arm::CORE[0], 0x3f80_0000).unwrap();
         b.write_register(0, Register::Arm32(arm::Register::S(0)), 0xdead_beef)
             .unwrap();
