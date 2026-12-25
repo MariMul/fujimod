@@ -833,6 +833,77 @@ mod tests {
         );
     }
     #[test]
+    fn disabled_thumb_vfp_enters_the_undefined_vector_two_bytes_on_and_the_handler_retries_it() {
+        let graph: factory::Graph = serde_json::from_value(json!({
+            "processors":[{"model":"cortex-a7","released":true,"mprofile":null,"rprofile":null,
+                "registers":[["Pc",0x1000],["Pstate",0xf3]]}],
+            "ram":[{"base":0,"size":0x2000}],
+            "mappings":[{"core":0,"address":0,"physical":0,"size":0x2000,"permissions":7}],
+            "dma_mappings":[{"address":0,"physical":0,"size":0x2000,"permissions":3}],
+            "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+        }))
+        .unwrap();
+        let mut b = graph
+            .build(
+                factory::Options::new(RunEngine::Unicorn)
+                    .with_translation_cache_size_bytes(1 << 20),
+                Bus::new(Mode::Strict),
+                None,
+            )
+            .unwrap();
+        b.configure_armv7a(
+            0,
+            Config {
+                mpidr: 0,
+                configuration_base: 0xffff0000,
+                cycles_per_tick: 1,
+                cache_sizes: None,
+            },
+        )
+        .unwrap();
+        let words = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        // Undefined vector: b 0x100.
+        b.write_physical(4, &words(&[0xea00003d])).unwrap();
+        // Enable CP10/CP11 in CPACR and FPEXC.EN, read S0 before the retry,
+        // change R0, count, then retry: subs pc, lr, #2.
+        b.write_physical(
+            0x100,
+            &words(&[
+                0xe3a0060f, 0xee010f50, 0xf57ff06f, 0xe3a00101, 0xeee80a10, 0xee104a10, 0xe3a00002,
+                0xe2833001, 0xe25ef002,
+            ]),
+        )
+        .unwrap();
+        // nop.w; vmov s0, r0; movs r2, #2; wfi, in Thumb state.
+        b.write_physical(
+            0x1000,
+            &words(&[0x8000f3af, 0x0a10ee00, 0xbf302202]),
+        )
+        .unwrap();
+        b.write_register(0, arm::CORE[0], 0x3f80_0000).unwrap();
+        b.write_register(0, Register::Arm32(arm::Register::S(0)), 0xdead_beef)
+            .unwrap();
+        b.run_for_instructions(100, 10).unwrap();
+        assert_eq!(b.read_register(0, arm::CORE[4]).unwrap(), 0xdead_beef);
+        assert_eq!(
+            b.read_register(0, Register::Arm32(arm::Register::S(0)))
+                .unwrap(),
+            2
+        );
+        assert_eq!(b.read_register(0, arm::CORE[3]).unwrap(), 1);
+        assert_eq!(b.read_register(0, arm::CORE[2]).unwrap(), 2);
+        let entries = b.armv7a_exception_entries(0).unwrap();
+        assert_eq!(
+            (entries.undefined, entries.irq, entries.data_abort),
+            (1, 0, 0)
+        );
+    }
+    #[test]
     fn zero_address_observation_stops_before_emulation_and_counts_each_resumed_instruction_once() {
         let graph: factory::Graph = serde_json::from_value(json!({
             "processors":[{"model":"cortex-a7","released":true,"mprofile":null,"rprofile":null,

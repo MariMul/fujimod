@@ -369,13 +369,20 @@ pub fn is_vfp_instruction(word: u32) -> bool {
     simd || (word >> 28 != 15 && word & 0x0c00_0e00 == 0x0c00_0a00)
 }
 
+/// Thumb-state encodings targeting the VFP or Advanced SIMD unit.
+pub fn is_thumb_vfp_instruction(first: u16, second: u16) -> bool {
+    let simd = first & 0xef00 == 0xef00 || first & 0xff10 == 0xf900;
+    simd || (first & 0xfc00 == 0xec00 && first & 0xff00 != 0xef00 && second & 0x0e00 == 0x0a00)
+}
+
 /// Take the undefined-instruction exception for a VFP/Advanced SIMD
 /// instruction at PC while CPACR or FPEXC.EN disables it, as the hardware
 /// does and the X-Processor Pro kernel relies on to enable its FP context
 /// lazily. Covers conditional CP10/CP11 encodings and the unconditional
 /// Advanced SIMD data-processing (0xf2/0xf3) and element/structure
-/// load/store (0xf4, bit 20 clear) encodings. Returns false for any other
-/// instruction, so the engine's refusal stands. Thumb entry is refused.
+/// load/store (0xf4, bit 20 clear) encodings, and their Thumb forms, whose
+/// LR_und is the address of the instruction plus 2 instead of 4. Returns false
+/// for any other instruction, so the engine's refusal stands.
 pub fn enter_disabled_vfp(cpu: &dyn Cpu) -> Result<bool, String> {
     let read = |r| {
         let mut b = [0; 8];
@@ -384,15 +391,26 @@ pub fn enter_disabled_vfp(cpu: &dyn Cpu) -> Result<bool, String> {
     };
     let write = |r, v: u32| cpu.write_register(r, &v.to_le_bytes());
     let cpsr = read(arm::CPSR)?;
-    if cpsr & 0x20 != 0 {
-        return Ok(false);
-    }
+    let thumb = cpsr & 0x20 != 0;
     let pc = read(Register::Pc)?;
     let mut bytes = [0; 4];
-    cpu.read_virtual(pc.into(), super::Access::Fetch, &mut bytes)?;
-    let word = u32::from_le_bytes(bytes);
-    if !is_vfp_instruction(word) {
-        return Ok(false);
+    if thumb {
+        // The second halfword of a 16-bit instruction can lie in an unmapped page.
+        cpu.read_virtual(pc.into(), super::Access::Fetch, &mut bytes[..2])?;
+        let first = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if first >> 11 < 0x1d {
+            return Ok(false);
+        }
+        let next = pc.wrapping_add(2);
+        cpu.read_virtual(next.into(), super::Access::Fetch, &mut bytes[2..])?;
+        if !is_thumb_vfp_instruction(first, u16::from_le_bytes([bytes[2], bytes[3]])) {
+            return Ok(false);
+        }
+    } else {
+        cpu.read_virtual(pc.into(), super::Access::Fetch, &mut bytes)?;
+        if !is_vfp_instruction(u32::from_le_bytes(bytes)) {
+            return Ok(false);
+        }
     }
     let cpacr = read(Register::Arm32(arm::Register::Cpacr))?;
     let privileged = cpsr & 31 != 0x10;
@@ -424,7 +442,7 @@ pub fn enter_disabled_vfp(cpu: &dyn Cpu) -> Result<bool, String> {
     let next = (cpsr & !(0x1f | 0x20 | 0x0600fc00 | 0x01000000 | 0x200)) | 0x1b | 0x80;
     write(arm::CPSR, next)?;
     write(arm::SPSR, cpsr)?;
-    write(arm::CORE[14], pc.wrapping_add(4))?;
+    write(arm::CORE[14], pc.wrapping_add(if thumb { 2 } else { 4 }))?;
     write(Register::Pc, base.wrapping_add(4))?;
     Ok(true)
 }
@@ -432,6 +450,27 @@ pub fn enter_disabled_vfp(cpu: &dyn Cpu) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumb_vfp_and_advanced_simd_encodings_are_recognised() {
+        for (first, second) in [
+            (0xefc0, 0x0050), // vmov.i32 q8, #0
+            (0xff00, 0x0150), // veor q0, q0, q0
+            (0xf960, 0x0a8d), // vld1.32 {d16-d17}, [r0]!
+            (0xee00, 0x0a10), // vmov s0, r0
+            (0xed2d, 0x8b02), // vpush {d8}
+        ] {
+            assert!(is_thumb_vfp_instruction(first, second), "{first:#x}");
+        }
+        for (first, second) in [
+            (0xee10, 0x1fb0), // mrc p15, 0, r1, c0, c0, 5
+            (0xf8d0, 0x1000), // ldr.w r1, [r0]
+            (0xf990, 0x1000), // ldrsb.w r1, [r0]
+            (0xf000, 0xf800), // bl
+        ] {
+            assert!(!is_thumb_vfp_instruction(first, second), "{first:#x}");
+        }
+    }
 
     #[test]
     fn exclusive_translation_fault_is_typed_with_original_address_and_access() {
