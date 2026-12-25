@@ -1461,6 +1461,27 @@ impl Device for Block {
             }
             return;
         }
+        // A driver resets an engine by clearing the ready bit beside the start
+        // bit. The word still carries the start bit of the last job: the reset
+        // starts nothing and drops it, so a later change of the word's other
+        // fields starts nothing either (X-T20 development engines: reset
+        // 0x1558e90 and 0x1557d78, fields 0x1558ef0, start 0x1559450).
+        let value = match (self.job, self.offset(address, size)) {
+            (Some(job), Some(offset)) if offset == job.start.0 => {
+                let kept = self.state.words.get(&offset).copied().unwrap_or(0) & job.start.1;
+                let reset = kept != 0
+                    && self.state.due.is_none()
+                    && self.idle.iter().any(|&(word, mask)| {
+                        word == offset && value & u64::from(mask) != u64::from(mask)
+                    });
+                if reset {
+                    value & !u64::from(job.start.1)
+                } else {
+                    value
+                }
+            }
+            _ => value,
+        };
         if let (Some(job), Some(offset), Ok(value)) =
             (self.job, self.offset(address, size), u32::try_from(value))
         {
@@ -1862,6 +1883,40 @@ mod tests {
             unit.restore(&serde_json::json!({ "words": [] , "due": 30 }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_reset_that_rewrites_the_control_word_starts_no_job() {
+        // X-T20 2.11: 0x1558e90 clears bit 28 of +0x00 and keeps the other
+        // bits; 0x1559450 starts the next job with bits 0 and 28.
+        use fujimod_emulator_devices::test_host::advance;
+        let base = 0xfffc_4000;
+        let job = Job {
+            start: (0, 1),
+            status: Some((0x3c, 1)),
+            stop: None,
+            irq: 132,
+            ticks: 100,
+        };
+        let mut unit = Block::new(base, 0x1000, vec![(0, 1 << 28), (0x3c, 1 << 20)], None)
+            .unwrap()
+            .with_job(job)
+            .unwrap();
+        let mut h = TestHost::new();
+        write(&mut unit, &mut h, base, 0x1280_0021);
+        advance(&mut unit, &mut h, 100);
+        assert_eq!(unit.state.jobs, 1);
+        write(&mut unit, &mut h, base + 0x3c, 1);
+        let word = read(&mut unit, &mut h, base) as u32;
+        assert_eq!(word & 1, 1);
+        write(&mut unit, &mut h, base, word & !(1 << 28));
+        assert_eq!(unit.state.due, None);
+        // A field write in between (0x1558ef0) reads the word back.
+        let word = read(&mut unit, &mut h, base) as u32;
+        write(&mut unit, &mut h, base, word | 2);
+        assert_eq!(unit.state.due, None);
+        write(&mut unit, &mut h, base, word | 1 << 28 | 1);
+        assert!(unit.state.due.is_some());
     }
 
     #[test]
